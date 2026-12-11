@@ -29,7 +29,9 @@
 # Build context root MUST be the `vllm/` dir (so ./patches, ./custom-esimd-kernels-vllm
 # and ./examples resolve).
 
-ARG VLLM_VERSION=v0.26.0
+# Qwen4-35B-A3B (qwen4_exp) requires vLLM >= v0.35.0 for SupportsHCSP,
+# MambaHybridModelState, PleShortConvAttentionBackend, and Qwen3_5ForConditionalGeneration.
+ARG VLLM_VERSION=v0.35.0
 # vllm-xpu-kernels pinned base commit (aligned with Dockerfile.dev).
 ARG VLLM_XPU_KERNELS_COMMIT=a6929869587fa6c40dbe393eedc96eeab076bfbb
 # oneDNN 3.12.3 fixes zero-pool pause/resume under native SYCL graph recording.

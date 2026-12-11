@@ -29,9 +29,12 @@
 # Build context root MUST be the `vllm/` dir (so ./patches, ./custom-esimd-kernels-vllm
 # and ./examples resolve).
 
-# Qwen4-35B-A3B (qwen4_exp) requires vLLM >= v0.35.0 for SupportsHCSP,
-# MambaHybridModelState, PleShortConvAttentionBackend, and Qwen3_5ForConditionalGeneration.
-ARG VLLM_VERSION=v0.35.0
+# Qwen4-35B-A3B (qwen4_exp) first landed in v0.30.0. v0.33.0 is the latest
+# release BEFORE the v0.34.0 "Remove Model Runner V1" restructure, so the
+# existing llm-scaler patches (which target vllm/v1/spec_decode/*.py and
+# vllm/v1/worker/gpu_model_runner.py) still apply with minimal rework.
+# Requires transformers >= 5.16.1 (Qwen4ExpConfig); we pin 5.18.0.
+ARG VLLM_VERSION=v0.33.0
 # vllm-xpu-kernels pinned base commit (aligned with Dockerfile.dev).
 ARG VLLM_XPU_KERNELS_COMMIT=a6929869587fa6c40dbe393eedc96eeab076bfbb
 # oneDNN 3.12.3 fixes zero-pool pause/resume under native SYCL graph recording.

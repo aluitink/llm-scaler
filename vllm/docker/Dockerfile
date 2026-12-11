@@ -118,22 +118,19 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update -y && \
     apt-get install -y --no-install-recommends --fix-missing git ca-certificates
 
-# vLLM v0.26.0 + multi-arc patch + v0.26 compatibility patches.
-# Backport the accepted-count ownership fix from vLLM#51599.
+# vLLM v0.33.0 + consolidated multi-arc patch (reworked for v0.33.0).
+# The patch includes all XPU/ESIMD changes, Qwen4-35B-A3B (qwen4_exp) support,
+# and compatibility fixes (gemma4 graph scalar, XPU memory accounting,
+# XPU allreduce functional, MTP accepted-count ownership).
 FROM source-base AS vllm-source
 ARG VLLM_VERSION
-COPY ./patches/vllm_for_multi_arc.patch ./patches/gemma4_graph_scalar.patch \
-     ./patches/xpu_memory_accounting.patch ./patches/xpu_allreduce_functional.patch \
-     ./patches/vllm_mtp_accepted_count_ownership.patch /tmp/patches/
+COPY ./patches/vllm_for_multi_arc_v0.33.0.patch /tmp/patches/
 RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
     set -eo pipefail && \
     git clone --depth 1 -b "${VLLM_VERSION}" https://github.com/vllm-project/vllm.git /src/vllm && \
     cd /src/vllm && \
-    for patch in vllm_for_multi_arc gemma4_graph_scalar xpu_memory_accounting \
-                 xpu_allreduce_functional vllm_mtp_accepted_count_ownership; do \
-        git apply --check "/tmp/patches/${patch}.patch" && \
-        git apply "/tmp/patches/${patch}.patch" || exit 1; \
-    done && \
+    git apply --check /tmp/patches/vllm_for_multi_arc_v0.33.0.patch && \
+    git apply /tmp/patches/vllm_for_multi_arc_v0.33.0.patch && \
     git diff --check && \
     sed -i 's/^torch==2.12.0$/torch==2.14.0/' requirements/xpu.txt
 

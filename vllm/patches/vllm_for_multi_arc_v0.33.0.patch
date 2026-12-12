@@ -6933,6 +6933,192 @@ index 0000000000..db6f894fa6
 +
 +if __name__ == "__main__":
 +    main()
+diff --git a/vllm/_custom_ops.py b/vllm/_custom_ops.py
+index effb39f7ac..3974d19bf1 100644
+--- a/vllm/_custom_ops.py
++++ b/vllm/_custom_ops.py
+@@ -1515,7 +1515,7 @@ def cutlass_encode_and_reorder_int4b_grouped(
+     return torch.ops._C.cutlass_encode_and_reorder_int4b_grouped(b_tensors)
+ 
+ 
+-if hasattr(torch.ops._C, "cutlass_encode_and_reorder_int4b_grouped"):
++if hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "cutlass_encode_and_reorder_int4b_grouped"):
+ 
+     @register_fake("_C::cutlass_encode_and_reorder_int4b_grouped")
+     def cutlass_encode_and_reorder_int4b_grouped_fake(b: torch.Tensor) -> torch.Tensor:
+@@ -1967,7 +1967,7 @@ def selective_scan_fwd(
+     u: torch.Tensor,
+     delta: torch.Tensor,
+     A: torch.Tensor,
+-    B: torch.Tensor,
++       B: torch.Tensor,
+     C: torch.Tensor,
+     D_: torch.Tensor | None,
+     z_: torch.Tensor | None,
+@@ -2359,6 +2359,31 @@ def fp32_router_gemm(
+     return output
+ 
+ 
++def _call_custom_op_with_optional_args(op, required_args, optional_args):
++    """Call a custom op with only the arguments in its native schema."""
++    overload = getattr(op, "default", op)
++    schema = getattr(overload, "_schema", None)
++
++    if schema is not None:
++        argument_names = {argument.name for argument in schema.arguments}
++        args = (*required_args,
++                *(value for name, value in optional_args
++                  if name in argument_names))
++        op(*args)
++        return
++
++    optional_args = tuple(optional_args)
++    for optional_count in range(len(optional_args), -1, -1):
++        candidate_args = optional_args[:optional_count]
++        try:
++            op(*required_args, *(value for _, value in candidate_args))
++            return
++        except (RuntimeError, TypeError) as exc:
++            message = str(exc).lower()
++            if "argument" not in message and "schema" not in message:
++                raise
++
++
+ def topk_softmax(
+     topk_weights: torch.Tensor,
+     topk_ids: torch.Tensor,
+@@ -2368,14 +2393,19 @@ def topk_softmax(
+     e_score_correction_bias: torch.Tensor | None = None,
+     is_padding: torch.Tensor | None = None,
+ ) -> None:
+-    torch.ops._moe_C.topk_softmax(
+-        topk_weights,
+-        topk_ids,
+-        token_expert_indices,
+-        gating_output,
+-        renormalize,
+-        e_score_correction_bias,
+-        is_padding,
++    _call_custom_op_with_optional_args(
++        torch.ops._moe_C.topk_softmax,
++        (
++            topk_weights,
++            topk_ids,
++            token_expert_indices,
++            gating_output,
++            renormalize,
++        ),
++        (
++            ("bias", e_score_correction_bias),
++            ("is_padding", is_padding),
++        ),
+     )
+ 
+ 
+@@ -2389,15 +2419,20 @@ def topk_sigmoid(
+     routed_scaling_factor: float = 1.0,
+     is_padding: torch.Tensor | None = None,
+ ) -> None:
+-    torch.ops._moe_C.topk_sigmoid(
+-        topk_weights,
+-        topk_ids,
+-        token_expert_indices,
+-        gating_output,
+-        renormalize,
+-        e_score_correction_bias,
+-        routed_scaling_factor,
+-        is_padding,
++    _call_custom_op_with_optional_args(
++        torch.ops._moe_C.topk_sigmoid,
++        (
++            topk_weights,
++            topk_ids,
++            token_expert_indices,
++            gating_output,
++            renormalize,
++        ),
++        (
++            ("bias", e_score_correction_bias),
++            ("routed_scaling_factor", routed_scaling_factor),
++            ("is_padding", is_padding),
++        ),
+     )
+ 
+ 
+@@ -2415,19 +2450,24 @@ def topk_hash_softplus_sqrt(
+     bias_vl: torch.Tensor | None = None,
+     image_sentinel_lo: int = 0,
+ ) -> None:
+-    torch.ops._moe_C.topk_softplus_sqrt(
+-        topk_weights,
+-        topk_indices,
+-        token_expert_indices,
+-        gating_output,
+-        renormalize,
+-        routed_scaling_factor,
+-        e_score_correction_bias,
+-        input_tokens,
+-        hash_indices_table,
+-        is_padding,
+-        bias_vl,
+-        image_sentinel_lo,
++    _call_custom_op_with_optional_args(
++        torch.ops._moe_C.topk_softplus_sqrt,
++        (
++            topk_weights,
++            topk_indices,
++            token_expert_indices,
++            gating_output,
++            renormalize,
++        ),
++        (
++            ("routed_scaling_factor", routed_scaling_factor),
++            ("bias", e_score_correction_bias),
++            ("input_ids", input_tokens),
++            ("tid2eid", hash_indices_table),
++            ("is_padding", is_padding),
++            ("bias_vl", bias_vl),
++            ("image_sentinel_lo", image_sentinel_lo),
++        ),
+     )
+ 
+ 
+@@ -2656,8 +2696,6 @@ def fused_qknorm_rope_cache(
+     Norm weights may be FP32 independently of QKV. A zero rotary dimension
+     skips RoPE; norm outputs are rounded to QKV dtype before rotation.
+     """
+-    if rotary_dim < 0 or rotary_dim > head_dim or rotary_dim % 8:
+-        raise ValueError("rotary_dim must be a multiple of 8 in [0, head_dim]")
+     q = qkv.new_empty((qkv.shape[0], num_q_heads * head_dim))
+     k = qkv.new_empty((qkv.shape[0], num_kv_heads * head_dim))
+     v = torch.empty_like(k)
+@@ -3587,7 +3625,7 @@ if hasattr(torch.ops._C, "int8_scaled_mm_with_quant"):
+         is_vnni: bool,
+     ) -> torch.Tensor:
+         M = mat1.size(0)
+-        N = mat2.size(0)
++        N = mat2.size(0) * mat2.size(-1)
+         return torch.empty((M, N), dtype=out_dtype)
+ 
+ 
+@@ -3674,7 +3712,7 @@ if hasattr(torch.ops._C, "fp8_scaled_mm_cpu"):
+         is_vnni: bool,
+     ) -> torch.Tensor:
+         M = mat1.size(0)
+-        N = mat2.size(0)
++        N = mat2.size(0) * mat2.size(-1)
+         return torch.empty((M, N), dtype=out_dtype, device=mat1.device)
+ 
+ 
+@@ -3926,7 +3964,7 @@ def create_onednn_mm(
+ ) -> CPUDNNLGEMMHandler:
+     handler = CPUDNNLGEMMHandler()
+     handler.k, handler.n = weight.size()
+-    # store the handler pointer in a tensor it doesn't get inlined
++    # store the handler pointer in a tensor in case it gets inlined
+     handler.handler_tensor = torch.tensor(
+         torch.ops._C.create_onednn_mm_handler(weight, primitive_cache_size),
+         dtype=torch.int64,
 diff --git a/vllm/_xpu_ops.py b/vllm/_xpu_ops.py
 index 166534e5b1..3abefc0426 100644
 --- a/vllm/_xpu_ops.py

@@ -19697,7 +19697,7 @@ index 0000000000000000000000000000000000000000..c1a5326ea1f142a8313607a85618eab1
 diff --git a/vllm/v1/attention/backends/flash_attn.py b/vllm/v1/attention/backends/flash_attn.py
 old mode 100755
 new mode 100644
-index c33def11a8ea51612200a8cc81f0e1ef35529bd4..586820ba44829f65ce1d19ec45a2665ea60365e3
+index c33def11a8ea51612200a8cc81f0e1ef35529bd4..974bb3f1a1eb55dc9af4a33c571a4bc5108729e6
 --- a/vllm/v1/attention/backends/flash_attn.py
 +++ b/vllm/v1/attention/backends/flash_attn.py
 @@ -4,6 +4,7 @@
@@ -19854,15 +19854,12 @@ index c33def11a8ea51612200a8cc81f0e1ef35529bd4..586820ba44829f65ce1d19ec45a2665e
      def forward(
          self,
          layer: torch.nn.Module,
-@@ -1295,6 +1378,74 @@ class FlashAttentionImpl(AttentionImpl):
+@@ -1295,6 +1378,71 @@ class FlashAttentionImpl(AttentionImpl):
          k_descale = layer._k_scale.expand(descale_shape)
          v_descale = layer._v_scale.expand(descale_shape)
  
-+        page_window = (
-+            attn_metadata.sliding_window
-+            if attn_metadata.sliding_window is not None
-+            else self.sliding_window
-+        )
++        metadata_window = getattr(attn_metadata, "sliding_window", None)
++        page_window = metadata_window if metadata_window is not None else self.sliding_window
 +        page_attn_op = self._get_esimd_page_attn_op()
 +        if (
 +            page_attn_op is not None
@@ -19929,7 +19926,7 @@ index c33def11a8ea51612200a8cc81f0e1ef35529bd4..586820ba44829f65ce1d19ec45a2665e
          if self.dcp_world_size > 1:
              self._forward_with_dcp(
                  query[:num_actual_tokens],
-@@ -1381,16 +1532,24 @@ class FlashAttentionImpl(AttentionImpl):
+@@ -1381,16 +1529,24 @@ class FlashAttentionImpl(AttentionImpl):
  
              dynamic_causal = None
              if isinstance(causal, torch.Tensor):

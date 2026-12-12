@@ -6934,7 +6934,7 @@ index 0000000000..db6f894fa6
 +if __name__ == "__main__":
 +    main()
 diff --git a/vllm/_xpu_ops.py b/vllm/_xpu_ops.py
-index 166534e5b1..be539e4f34 100644
+index 166534e5b1..3abefc0426 100644
 --- a/vllm/_xpu_ops.py
 +++ b/vllm/_xpu_ops.py
 @@ -198,33 +198,13 @@ def _gdn_attention_core_xpu_impl(
@@ -6995,7 +6995,27 @@ index 166534e5b1..be539e4f34 100644
          num_actual_tokens=num_actual_tokens,  # type: ignore[attr-defined]
          tp_size=self.tp_size,
          reorder_input=not self.gqa_interleaved_layout,
-@@ -1049,6 +1031,10 @@ class xpu_ops:
+@@ -652,7 +634,18 @@ def _xpu_fused_input_norm_impl(
+         dtype=visual_dtype,
+         device=x.device,
+     )
+-    torch.ops._xpu_C.fused_input_norm(out, x.contiguous(), weight, bias)
++    if hasattr(torch.ops._xpu_C, "fused_input_norm"):
++        torch.ops._xpu_C.fused_input_norm(out, x.contiguous(), weight, bias)
++        return out
++
++    # Fallback for environments where the installed XPU kernels don't
++    # expose fused_input_norm in torch.ops._xpu_C.
++    tmp = x.contiguous()
++    if weight is not None:
++        tmp = tmp * weight.view(1, -1)
++    if bias is not None:
++        tmp = tmp + bias.view(1, -1)
++    out.copy_(tmp.to(visual_dtype))
+     return out
+ 
+ 
+@@ -1049,6 +1042,10 @@ class xpu_ops:
          dynamic_causal: torch.Tensor | None = None,
          mask_mod: Callable | None = None,
          aux_tensors: list | None = None,
@@ -7006,7 +7026,7 @@ index 166534e5b1..be539e4f34 100644
          **kwargs,
      ):
          assert cu_seqlens_k is not None or seqused_k is not None, (
-@@ -1076,6 +1062,16 @@ class xpu_ops:
+@@ -1076,6 +1073,16 @@ class xpu_ops:
              assert len(window_size) == 2
              real_window_size = (window_size[0], window_size[1])  # noqa: F841
  
@@ -7023,7 +7043,7 @@ index 166534e5b1..be539e4f34 100644
          return flash_attn_varlen_func(
              out=out,
              q=q,
-@@ -1097,6 +1093,13 @@ class xpu_ops:
+@@ -1097,6 +1104,13 @@ class xpu_ops:
              q_descale=q_descale,
              k_descale=k_descale,
              v_descale=v_descale,
@@ -9388,6 +9408,26 @@ index 10c8cf3aef..a7ac062d09 100644
 +            router_logits=router_logits,
 +            input_ids=input_ids,
 +        )
+diff --git a/vllm/model_executor/layers/fusion/mm_input_norm.py b/vllm/model_executor/layers/fusion/mm_input_norm.py
+index 4f8da46a66..af27022e50 100644
+--- a/vllm/model_executor/layers/fusion/mm_input_norm.py
++++ b/vllm/model_executor/layers/fusion/mm_input_norm.py
+@@ -322,9 +322,14 @@ class FusedMMInputNorm(CustomOp):
+         if pixel_values.dtype != torch.uint8:
+             return self.forward_cuda(pixel_values, visual_dtype)
+ 
+-        # For uint8 input, falls to xpu_fused_input_norm from xpu kernels
++        # For uint8 input, prefer xpu_fused_input_norm from xpu kernels.
++        # Some kernel builds do not export torch.ops._xpu_C.fused_input_norm,
++        # so keep a safe fallback instead of crashing during engine init.
+         import vllm._xpu_ops  # noqa: F401
+ 
++        if not hasattr(torch.ops._xpu_C, "fused_input_norm"):
++            return self.forward_native(pixel_values, visual_dtype)
++
+         return torch.ops.vllm.xpu_fused_input_norm(
+             pixel_values, self.weight, self.bias, visual_dtype
+         )
 diff --git a/vllm/model_executor/layers/layernorm.py b/vllm/model_executor/layers/layernorm.py
 index 9789dc1751..bf0cbba672 100644
 --- a/vllm/model_executor/layers/layernorm.py
@@ -13888,7 +13928,7 @@ index b0d23b119e..5bf8113f4d 100644
      spec_config = vllm_config.speculative_config
      assert spec_config is not None
 diff --git a/vllm/model_executor/models/qwen3_next.py b/vllm/model_executor/models/qwen3_next.py
-index ee5c05d0a4..30b5e31ce6 100644
+index ee5c05d0a4..54909118b2 100644
 --- a/vllm/model_executor/models/qwen3_next.py
 +++ b/vllm/model_executor/models/qwen3_next.py
 @@ -2,8 +2,11 @@
@@ -13904,7 +13944,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
  import torch
  from torch import nn
-@@ -16,12 +19,16 @@ from vllm.distributed import (
+@@ -16,12 +19,17 @@ from vllm.distributed import (
      get_pp_group,
      get_tensor_model_parallel_world_size,
      tensor_model_parallel_all_gather,
@@ -13912,6 +13952,7 @@ index ee5c05d0a4..30b5e31ce6 100644
      tensor_model_parallel_reduce_scatter,
  )
 +from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
  from vllm.model_executor.layers.attention import Attention
  from vllm.model_executor.layers.fused_moe import (
      FusedMoEFactory,
@@ -13921,7 +13962,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  )
  from vllm.model_executor.layers.fused_moe.utils import (
      is_model_fused_shared_expert_compatible,
-@@ -32,6 +39,7 @@ from vllm.model_executor.layers.layernorm import (
+@@ -32,6 +40,7 @@ from vllm.model_executor.layers.layernorm import (
      GemmaRMSNorm as Qwen3NextRMSNorm,
  )
  from vllm.model_executor.layers.linear import (
@@ -13929,7 +13970,7 @@ index ee5c05d0a4..30b5e31ce6 100644
      QKVParallelLinear,
      ReplicatedLinear,
      RowParallelLinear,
-@@ -61,6 +69,12 @@ from vllm.platforms import current_platform
+@@ -61,6 +70,12 @@ from vllm.platforms import current_platform
  from vllm.sequence import IntermediateTensors
  from vllm.v1.attention.backend import AttentionType
  
@@ -13942,13 +13983,15 @@ index ee5c05d0a4..30b5e31ce6 100644
  from .interfaces import (
      EagleModelMixin,
      HasInnerState,
-@@ -82,6 +96,81 @@ from .utils import (
+@@ -82,6 +97,83 @@ from .utils import (
  )
  
  KVCache = tuple[torch.Tensor, torch.Tensor]
 +_QWEN3_NEXT_PLAIN_MROPE = "_qwen3_next_plain_mrope"
 +_DISABLE_ESIMD_MOE_ROUTER = os.getenv("VLLM_XPU_DISABLE_ESIMD_MOE_ROUTER", "0") == "1"
 +_ESIMD_MOE_ROUTER_MAX_TOKENS = 17
++
++logger = init_logger(__name__)
 +
 +
 +def _get_router_quant_config(
@@ -14024,7 +14067,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
  
  def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
-@@ -193,6 +282,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
+@@ -193,6 +285,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
              config.num_experts,
              prefix=f"{prefix}.gate",
          )
@@ -14032,7 +14075,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
          self.shared_expert_gate = ReplicatedLinear(
              config.hidden_size,
-@@ -219,6 +309,10 @@ class Qwen3NextSparseMoeBlock(nn.Module):
+@@ -219,6 +312,10 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                  disable_tp=self.replicate_shared_expert,
                  prefix=f"{prefix}.shared_expert",
              )
@@ -14043,7 +14086,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
          self.experts = FusedMoEFactory(
              shared_experts=(
-@@ -243,6 +337,554 @@ class Qwen3NextSparseMoeBlock(nn.Module):
+@@ -243,6 +340,554 @@ class Qwen3NextSparseMoeBlock(nn.Module):
              if self.shared_expert is None
              else None,
          )
@@ -14598,7 +14641,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
      def forward(
          self,
-@@ -257,6 +899,24 @@ class Qwen3NextSparseMoeBlock(nn.Module):
+@@ -257,6 +902,24 @@ class Qwen3NextSparseMoeBlock(nn.Module):
          if self.is_sequence_parallel and not already_sequence_parallel:
              hidden_states = sequence_parallel_chunk(hidden_states)
  
@@ -14623,7 +14666,7 @@ index ee5c05d0a4..30b5e31ce6 100644
          replicated_shared_output = (
              self.shared_expert(hidden_states)
              if self.replicate_shared_expert and self.shared_expert is not None
-@@ -332,6 +992,7 @@ class Qwen3NextAttention(nn.Module):
+@@ -332,6 +995,7 @@ class Qwen3NextAttention(nn.Module):
              quant_config=quant_config,
              prefix=f"{prefix}.o_proj",
          )
@@ -14631,7 +14674,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
          self.rotary_emb = get_rope(
              head_size=self.head_dim,
-@@ -373,6 +1034,7 @@ class Qwen3NextAttention(nn.Module):
+@@ -373,6 +1037,7 @@ class Qwen3NextAttention(nn.Module):
          # Fuse the gated split + QK-RMSNorm + (partial) NeoX RoPE + gate copy.
          mm_config = model_config.multimodal_config if model_config else None
          text_only = mm_config is None or mm_config.language_model_only
@@ -14639,7 +14682,7 @@ index ee5c05d0a4..30b5e31ce6 100644
          mrope_section = getattr(self.rotary_emb, "mrope_section", None)
          supports_mrope = bool(
              type(self.rotary_emb) is MRotaryEmbedding
-@@ -460,12 +1122,53 @@ class Qwen3NextAttention(nn.Module):
+@@ -460,12 +1125,53 @@ class Qwen3NextAttention(nn.Module):
          positions: torch.Tensor,
          hidden_states: torch.Tensor,
      ) -> torch.Tensor:
@@ -14697,7 +14740,7 @@ index ee5c05d0a4..30b5e31ce6 100644
          return output
  
  
-@@ -505,6 +1208,11 @@ class Qwen3NextDecoderLayer(nn.Module):
+@@ -505,6 +1211,11 @@ class Qwen3NextDecoderLayer(nn.Module):
                  gqa_interleaved_layout=True,
                  reduce_results=not self.use_attn_reduce_scatter_for_moe,
              )
@@ -14709,7 +14752,7 @@ index ee5c05d0a4..30b5e31ce6 100644
          elif self.layer_type == "full_attention":
              self.self_attn = Qwen3NextAttention(
                  config,
-@@ -530,6 +1238,10 @@ class Qwen3NextDecoderLayer(nn.Module):
+@@ -530,6 +1241,10 @@ class Qwen3NextDecoderLayer(nn.Module):
                  quant_config=quant_config,
                  prefix=f"{prefix}.mlp",
              )
@@ -14720,7 +14763,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
          self.input_layernorm = Qwen3NextRMSNorm(
              config.hidden_size, eps=config.rms_norm_eps
-@@ -554,6 +1266,23 @@ class Qwen3NextDecoderLayer(nn.Module):
+@@ -554,6 +1269,23 @@ class Qwen3NextDecoderLayer(nn.Module):
                      config.hidden_size,
                  ),
              )
@@ -14744,7 +14787,7 @@ index ee5c05d0a4..30b5e31ce6 100644
  
      def forward(
          self,
-@@ -563,24 +1292,49 @@ class Qwen3NextDecoderLayer(nn.Module):
+@@ -563,24 +1295,49 @@ class Qwen3NextDecoderLayer(nn.Module):
          **kwargs: object,
      ):
          full_num_tokens = positions.shape[-1]
@@ -14801,7 +14844,7 @@ index ee5c05d0a4..30b5e31ce6 100644
          else:
              raise ValueError("Invalid layer_type")
  
-@@ -603,14 +1357,61 @@ class Qwen3NextDecoderLayer(nn.Module):
+@@ -603,14 +1360,61 @@ class Qwen3NextDecoderLayer(nn.Module):
              hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
  
          # Fully Connected
@@ -14954,7 +14997,7 @@ index 0000000000..1a4a764707
 +]
 diff --git a/vllm/models/qwen4_exp/xpu/hyperconnection.py b/vllm/models/qwen4_exp/xpu/hyperconnection.py
 new file mode 100644
-index 0000000000..396787285c
+index 0000000000..93125bb209
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/xpu/hyperconnection.py
 @@ -0,0 +1,286 @@
@@ -15055,7 +15098,7 @@ index 0000000000..396787285c
 +        [hc_lowrank, hc_count, down_and_injection.shape[-1] - hc_lowrank - hc_count],
 +        dim=-1,
 +    )
-+    return F.silu(lowrank.float()) / hc_count, injection
++    return (F.silu(lowrank.float()) / hc_count).to(lowrank.dtype), injection
 +
 +
 +class GatedResidual(nn.Module):
@@ -15148,7 +15191,7 @@ index 0000000000..396787285c
 +        """Down projection + SiLU; also returns injection logits if combined."""
 +        if not self.use_combine:
 +            lowrank = self.input_mix_weight_down(xn)
-+            return F.silu(lowrank.float()) / self.hc_count, None
++            return (F.silu(lowrank.float()) / self.hc_count).to(lowrank.dtype), None
 +
 +        down_and_injection = self.input_mix_weight_down_block_inject(xn)
 +        lowrank, injection = _fused_down_silu(
@@ -15246,10 +15289,10 @@ index 0000000000..396787285c
 +]
 diff --git a/vllm/models/qwen4_exp/xpu/model.py b/vllm/models/qwen4_exp/xpu/model.py
 new file mode 100644
-index 0000000000..a7d5a8d32d
+index 0000000000..c3488638bc
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/xpu/model.py
-@@ -0,0 +1,1103 @@
+@@ -0,0 +1,1107 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Inference-only Qwen4Exp model — XPU variant.
@@ -15862,6 +15905,10 @@ index 0000000000..a7d5a8d32d
 +            "hashstats_",
 +            "token_lookup",
 +            "hyper_connection_mixer.block_inject_weight",
++            # XPU fallback uses Qwen3NextAttention for QSA layers and therefore
++            # has no `self_attn.indexer` module; drop checkpoint-only indexer
++            # tensors emitted by native Qwen4 QSA checkpoints.
++            "self_attn.indexer",
 +        )
 +        mapper = self.hf_to_vllm_mapper | WeightsMapper(
 +            orig_to_new_substr={substr: None for substr in skip_substrs}
@@ -18159,10 +18206,10 @@ index 0000000000..1869ec00b5
 +__all__ = ["Qwen4ParserReasoningAdapter"]
 diff --git a/vllm/renderers/qwen4.py b/vllm/renderers/qwen4.py
 new file mode 100644
-index 0000000000..082d226a1f
+index 0000000000..e35d10a55f
 --- /dev/null
 +++ b/vllm/renderers/qwen4.py
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,178 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +from typing import cast
@@ -18181,7 +18228,16 @@ index 0000000000..082d226a1f
 +from vllm.utils.async_utils import make_async
 +from vllm.utils.func_utils import supports_kw
 +
-+from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
++try:
++    # Present in newer renderer stacks.
++    from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
++except ImportError:
++    # Compatibility fallback for v0.33-era base renderer modules.
++    HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = (
++        "chat_template",
++        "tokenize",
++        "return_dict",
++    )
 +from .hf import BaseHfRenderer
 +from .inputs import DictPrompt
 +from .inputs.preprocess import parse_dec_only_prompt

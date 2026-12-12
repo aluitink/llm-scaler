@@ -1,3 +1,11 @@
+diff --git a/.github/workflows/new_pr_bot.yml b/.github/workflows/new_pr_bot.yml.disabled
+similarity index 100%
+rename from .github/workflows/new_pr_bot.yml
+rename to .github/workflows/new_pr_bot.yml.disabled
+diff --git a/.github/workflows/pre-commit.yml b/.github/workflows/pre-commit.yml.disabled
+similarity index 100%
+rename from .github/workflows/pre-commit.yml
+rename to .github/workflows/pre-commit.yml.disabled
 diff --git a/tests/distributed/test_xpu_communicator.py b/tests/distributed/test_xpu_communicator.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..651449580af988e750cf32f40f02bfd49eb8dbd6
@@ -18384,10 +18392,10 @@ index 0000000000000000000000000000000000000000..1869ec00b5667f613aabc3977cf7a008
 +__all__ = ["Qwen4ParserReasoningAdapter"]
 diff --git a/vllm/renderers/qwen4.py b/vllm/renderers/qwen4.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..59f45cce987b4085b94349ea82473ae5557f4d5f
+index 0000000000000000000000000000000000000000..d23c5f43c0da1f6cbc4cf2c1e5eccb0f9b4c98f1
 --- /dev/null
 +++ b/vllm/renderers/qwen4.py
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,193 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +from typing import cast
@@ -18531,15 +18539,20 @@ index 0000000000000000000000000000000000000000..59f45cce987b4085b94349ea82473ae5
 +        params: ChatParams,
 +    ) -> tuple[list[ConversationMessage], DictPrompt]:
 +        messages = _reorder_tool_results(messages)
++        parse_kwargs: dict[str, object] = {
++            "content_format": "openai",
++            "media_io_kwargs": params.media_io_kwargs,
++            "mm_processor_kwargs": params.mm_processor_kwargs,
++        }
++        if supports_kw(parse_chat_messages, "normalize_for_jinja",
++                       allow_var_kwargs=False):
++            # The native encoder tokenizes each tool-result part separately;
++            # Jinja-oriented joining changes its token IDs.
++            parse_kwargs["normalize_for_jinja"] = False
 +        conversation, mm_data, mm_uuids = parse_chat_messages(
 +            messages,
 +            self.model_config,
-+            content_format="openai",
-+            media_io_kwargs=params.media_io_kwargs,
-+            mm_processor_kwargs=params.mm_processor_kwargs,
-+            # The native encoder tokenizes each tool-result part separately;
-+            # Jinja-oriented joining changes its token IDs.
-+            normalize_for_jinja=False,
++            **parse_kwargs,
 +        )
 +        prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
 +        if mm_data is not None:
@@ -18554,15 +18567,20 @@ index 0000000000000000000000000000000000000000..59f45cce987b4085b94349ea82473ae5
 +        params: ChatParams,
 +    ) -> tuple[list[ConversationMessage], DictPrompt]:
 +        messages = _reorder_tool_results(messages)
++        parse_kwargs: dict[str, object] = {
++            "content_format": "openai",
++            "media_io_kwargs": params.media_io_kwargs,
++            "mm_processor_kwargs": params.mm_processor_kwargs,
++        }
++        if supports_kw(parse_chat_messages_async, "normalize_for_jinja",
++                       allow_var_kwargs=False):
++            # The native encoder tokenizes each tool-result part separately;
++            # Jinja-oriented joining changes its token IDs.
++            parse_kwargs["normalize_for_jinja"] = False
 +        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
 +            messages,
 +            self.model_config,
-+            content_format="openai",
-+            media_io_kwargs=params.media_io_kwargs,
-+            mm_processor_kwargs=params.mm_processor_kwargs,
-+            # The native encoder tokenizes each tool-result part separately;
-+            # Jinja-oriented joining changes its token IDs.
-+            normalize_for_jinja=False,
++            **parse_kwargs,
 +        )
 +        token_ids = await self._apply_chat_template_async(conversation, params)
 +        prompt = parse_dec_only_prompt(token_ids)

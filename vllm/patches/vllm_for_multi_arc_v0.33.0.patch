@@ -7120,68 +7120,71 @@ index effb39f7ac13bc447fdd5f627b6083d12d95a476..3974d19bf15a4538c6b53a7fd128facb
          torch.ops._C.create_onednn_mm_handler(weight, primitive_cache_size),
          dtype=torch.int64,
 diff --git a/vllm/_xpu_ops.py b/vllm/_xpu_ops.py
-index 166534e5b1a78c28fe4820005835959758bae20c..3abefc0426a8f1ecc5b7533be106e1874e4fc955 100644
+index 166534e5b1a78c28fe4820005835959758bae20c..9d22fce86b96a2eb527e7308fc8272351895c37b 100644
 --- a/vllm/_xpu_ops.py
 +++ b/vllm/_xpu_ops.py
-@@ -198,33 +198,13 @@ def _gdn_attention_core_xpu_impl(
-     assert isinstance(attn_metadata, GDNAttentionMetadata)
+@@ -175,6 +175,10 @@ def _fused_add_nemotron_layer_norm_impl(
+     torch.ops._C.fused_add_nemotron_layer_norm(input, residual, weight, bias, epsilon)
  
-     num_actual_tokens = attn_metadata.num_actual_tokens
--    num_accepted_tokens = attn_metadata.num_accepted_tokens
--
-     num_prefills = attn_metadata.num_prefills
-     num_decodes = attn_metadata.num_decodes
-     num_spec_decodes = attn_metadata.num_spec_decodes
  
-     has_initial_state = attn_metadata.has_initial_state
++# The SYCL GDN kernel processes prefills in 64-token chunks.
++SYCL_GDN_CHECKPOINT_ALIGNMENT = 64
++
++
+ def _gdn_attention_core_xpu_impl(
+     core_attn_out: torch.Tensor,
+     z: torch.Tensor,
+@@ -208,7 +212,7 @@ def _gdn_attention_core_xpu_impl(
  
--    non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
--    non_spec_token_indx = attn_metadata.non_spec_token_indx
+     non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
+     non_spec_token_indx = attn_metadata.non_spec_token_indx
 -    non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
--    non_spec_state_indices_tensor = (
--        non_spec_state_indices_tensor.contiguous()
--        if non_spec_state_indices_tensor is not None
--        else None
--    )
--
--    spec_query_start_loc = attn_metadata.spec_query_start_loc
--    spec_token_indx = attn_metadata.spec_token_indx
--    spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
--
--    spec_sequence_masks = attn_metadata.spec_sequence_masks
--    if spec_sequence_masks is not None:
--        if non_spec_token_indx is not None:
--            non_spec_token_indx = non_spec_token_indx.to(torch.int32)
--        if spec_token_indx is not None:
--            spec_token_indx = spec_token_indx.to(torch.int32)
-+    index_tensors = _prepare_xpu_gdn_index_tensors(attn_metadata)
++    non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
+     non_spec_state_indices_tensor = (
+         non_spec_state_indices_tensor.contiguous()
+         if non_spec_state_indices_tensor is not None
+@@ -217,7 +221,7 @@ def _gdn_attention_core_xpu_impl(
  
-     conv_weights = self.conv1d.weight.view(
+     spec_query_start_loc = attn_metadata.spec_query_start_loc
+     spec_token_indx = attn_metadata.spec_token_indx
+-    spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
++    spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor
+ 
+     spec_sequence_masks = attn_metadata.spec_sequence_masks
+     if spec_sequence_masks is not None:
+@@ -230,6 +234,23 @@ def _gdn_attention_core_xpu_impl(
          self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-@@ -250,13 +230,15 @@ def _gdn_attention_core_xpu_impl(
-         num_decodes=num_decodes,  # type: ignore[attr-defined]
-         num_spec_decodes=num_spec_decodes,  # type: ignore[attr-defined]
-         has_initial_state=has_initial_state,  # type: ignore[attr-defined]
--        non_spec_query_start_loc=non_spec_query_start_loc,  # type: ignore[attr-defined]
--        non_spec_token_indx=non_spec_token_indx,  # type: ignore[attr-defined]
--        non_spec_state_indices_tensor=non_spec_state_indices_tensor,  # type: ignore[attr-defined]
--        spec_query_start_loc=spec_query_start_loc,  # type: ignore[attr-defined]
--        spec_token_indx=spec_token_indx,  # type: ignore[attr-defined]
--        spec_state_indices_tensor=spec_state_indices_tensor,
--        num_accepted_tokens=num_accepted_tokens,  # type: ignore[attr-defined]
-+        non_spec_query_start_loc=index_tensors["non_spec_query_start_loc"],
-+        non_spec_token_indx=index_tensors["non_spec_token_indx"],
-+        non_spec_state_indices_tensor=index_tensors[
-+            "non_spec_state_indices_tensor"
-+        ],
-+        spec_query_start_loc=index_tensors["spec_query_start_loc"],
-+        spec_token_indx=index_tensors["spec_token_indx"],
-+        spec_state_indices_tensor=index_tensors["spec_state_indices_tensor"],
-+        num_accepted_tokens=index_tensors["num_accepted_tokens"],
+     )
+ 
++    # Only passed when set, so kernels without checkpoint support still work.
++    checkpoint_kwargs: dict[str, torch.Tensor] = {}
++    checkpoint = attn_metadata.checkpoint
++    if checkpoint is not None:
++        assert non_spec_query_start_loc is not None
++        num_pad_rows = (
++            non_spec_query_start_loc.numel() - 1 - checkpoint.checkpoint_offsets.numel()
++        )
++        checkpoint_kwargs = {
++            "checkpoint_offsets": torch.nn.functional.pad(
++                checkpoint.checkpoint_offsets, (0, num_pad_rows)
++            ),
++            "checkpoint_state_indices": torch.nn.functional.pad(
++                checkpoint.state_indices.to(torch.int32), (0, num_pad_rows)
++            ),
++        }
++
+     torch.ops._xpu_C.gdn_attention(
+         core_attn_out,
+         z,
+@@ -260,6 +281,7 @@ def _gdn_attention_core_xpu_impl(
          num_actual_tokens=num_actual_tokens,  # type: ignore[attr-defined]
          tp_size=self.tp_size,
          reorder_input=not self.gqa_interleaved_layout,
-@@ -652,7 +634,18 @@ def _xpu_fused_input_norm_impl(
++        **checkpoint_kwargs,
+     )
+ 
+ 
+@@ -652,7 +674,18 @@ def _xpu_fused_input_norm_impl(
          dtype=visual_dtype,
          device=x.device,
      )
@@ -7201,7 +7204,7 @@ index 166534e5b1a78c28fe4820005835959758bae20c..3abefc0426a8f1ecc5b7533be106e187
      return out
  
  
-@@ -1049,6 +1042,10 @@ class xpu_ops:
+@@ -1049,6 +1082,10 @@ class xpu_ops:
          dynamic_causal: torch.Tensor | None = None,
          mask_mod: Callable | None = None,
          aux_tensors: list | None = None,
@@ -7212,7 +7215,7 @@ index 166534e5b1a78c28fe4820005835959758bae20c..3abefc0426a8f1ecc5b7533be106e187
          **kwargs,
      ):
          assert cu_seqlens_k is not None or seqused_k is not None, (
-@@ -1076,6 +1073,16 @@ class xpu_ops:
+@@ -1076,6 +1113,16 @@ class xpu_ops:
              assert len(window_size) == 2
              real_window_size = (window_size[0], window_size[1])  # noqa: F841
  
@@ -7229,7 +7232,7 @@ index 166534e5b1a78c28fe4820005835959758bae20c..3abefc0426a8f1ecc5b7533be106e187
          return flash_attn_varlen_func(
              out=out,
              q=q,
-@@ -1097,6 +1104,13 @@ class xpu_ops:
+@@ -1097,6 +1144,13 @@ class xpu_ops:
              q_descale=q_descale,
              k_descale=k_descale,
              v_descale=v_descale,
@@ -18392,10 +18395,10 @@ index 0000000000000000000000000000000000000000..1869ec00b5667f613aabc3977cf7a008
 +__all__ = ["Qwen4ParserReasoningAdapter"]
 diff --git a/vllm/renderers/qwen4.py b/vllm/renderers/qwen4.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d23c5f43c0da1f6cbc4cf2c1e5eccb0f9b4c98f1
+index 0000000000000000000000000000000000000000..43edb6c3aeea39b4cb0193cc59cfb71451c7d29a
 --- /dev/null
 +++ b/vllm/renderers/qwen4.py
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,199 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +from typing import cast
@@ -18522,6 +18525,12 @@ index 0000000000000000000000000000000000000000..d23c5f43c0da1f6cbc4cf2c1e5eccb0f
 +            kwargs["enable_thinking"] = kwargs.pop("thinking")
 +        if kwargs.get("reasoning_effort") == "none":
 +            kwargs["reasoning_effort"] = "off"
++        enable_thinking = kwargs.get("enable_thinking")
++        reasoning_effort = kwargs.get("reasoning_effort")
++        if enable_thinking is False and reasoning_effort != "off":
++            kwargs["reasoning_effort"] = "off"
++        elif enable_thinking is True and reasoning_effort == "off":
++            kwargs["reasoning_effort"] = "low"
 +        tools = kwargs.pop("tools", None)
 +        kwargs = {
 +            key: value

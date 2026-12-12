@@ -18,14 +18,23 @@ oneccl==2022.1.2
 oneccl-devel==2022.1.2
 intel-pti==1.1.0
 xgrammar==0.2.8
-transformers==5.10.4
+# Qwen4ExpConfig / Qwen4ExpTextConfig require transformers >= 5.18.0.
+# Qwen4-35B-A3B checkpoints ship model_type `qwen4_moe` (a newer alias of
+# qwen4_exp, added to transformers in 5.26.0). We stay on 5.18.0 and instead
+# ship mainline's `qwen4_moe` -> `qwen4_exp` config adapter in the vLLM patch
+# (vllm/transformers_utils/config.py), so no transformers bump is required.
+transformers==5.20.2
 huggingface-hub>=1.5.0,<2.0
 # datasets 5.1.0 (vLLM XPU dependency) bounds fsspec. Preserve the validated
 # filesystem and locking stack when resolving Hub's transitive dependencies.
 fsspec==2026.7.0
 filelock==4.2.12
 numpy==2.2.6
+# vLLM v0.33.0 and LMCache require setuptools <81.0.0; keep the upper bound at
+# 81 so the shared constraint also satisfies vllm-xpu-kernels' build
+# requirements (which declare setuptools>=77.0.3,<80.0.0).
 setuptools==80.10.2
+setuptools<81.0.0
 opentelemetry-api==1.40.0
 opentelemetry-sdk==1.40.0
 opentelemetry-exporter-otlp==1.40.0

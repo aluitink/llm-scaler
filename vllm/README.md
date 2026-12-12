@@ -1086,6 +1086,7 @@ To enable it when launching the API server, add:
 | Qwen/Qwen3.8-27B                           |  ✅  |         ✅         |          ✅          |       |                           |
 | Qwen/Qwen3.8-27B-FP8                       |      |                    |                      |       | Pre-quantized offline FP8 model |
 | Qwen/Qwen3.5-122B-A10B                     |      |         ✅         |          ✅          |       |                           |
+| Qwen/Qwen4-35B-A3B                         |  ✅  |         ✅         |          ✅          |       | MoE + GDN + HC. PLE/QSA not yet ported to XPU. |
 | Qwen/QwQ-32B                               |  ✅  |         ✅         |          ✅          |       |                           |
 | mistralai/Ministral-8B-Instruct-2410       |  ✅  |         ✅         |          ✅          |       |                           |
 | mistralai/Mixtral-8x7B-Instruct-v0.1       |  ✅  |         ✅         |          ✅          |       |                           |
@@ -1423,14 +1424,20 @@ MTP is useful when:
 - Your model natively supports MTP.
 - You want model-based speculative decoding with minimal extra configuration.
 
-**Supported models:** Currently verified with `Qwen3.6-27B` and `Qwen3.6-35B-A3B` and `gemma-4-26B-A4B-it` and `gemma-4-31B-it` models.
+**Supported models:** Currently verified with `Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `gemma-4-26B-A4B-it`, and `gemma-4-31B-it` models.
 
 #### Qwen Native MTP
 
-Use `"method": "qwen3_5_mtp"` when serving Qwen MTP:
+Use `"method": "qwen3_5_mtp"` when serving Qwen3.5/3.6 MTP:
 
 ```bash
 --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}'
+```
+
+Use `"method": "qwen4_exp_mtp"` when serving Qwen4 MTP:
+
+```bash
+--speculative-config '{"method":"qwen4_exp_mtp","num_speculative_tokens":4}'
 ```
 
 #### Gemma 4 Assistant Models

@@ -28,3 +28,4 @@ wheelhouse/
 # OS
 .DS_Store
 Thumbs.db
+.qwen4-port/vllm-v0.33.0/

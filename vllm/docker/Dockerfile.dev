@@ -49,12 +49,13 @@ RUN git clone --depth 1 --branch "${VLLM_VERSION}" \
 
 WORKDIR /workspace/vllm
 
-RUN ./tools/install_protoc.sh && \
-    python3 -m pip install --no-cache-dir -r requirements/build/rust.txt
+# v0.33.0 compiles its .proto files in-process (protox/tonic-prost-build), so
+# no protoc binary is needed; the script was removed from the vLLM tree.
+RUN python3 -m pip install --no-cache-dir -r requirements/build/rust.txt
 
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
-    bash build_rust.sh
+    bash tools/build_rust.sh
 
 FROM intel/omix:0.1.0-devel-ubuntu24.04
 

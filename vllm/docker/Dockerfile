@@ -29,7 +29,12 @@
 # Build context root MUST be the `vllm/` dir (so ./patches, ./custom-esimd-kernels-vllm
 # and ./examples resolve).
 
-ARG VLLM_VERSION=v0.26.0
+# Qwen4-35B-A3B (qwen4_exp) first landed in v0.30.0. v0.33.0 is the latest
+# release BEFORE the v0.34.0 "Remove Model Runner V1" restructure, so the
+# existing llm-scaler patches (which target vllm/v1/spec_decode/*.py and
+# vllm/v1/worker/gpu_model_runner.py) still apply with minimal rework.
+# Requires transformers >= 5.16.1 (Qwen4ExpConfig); we pin 5.18.0.
+ARG VLLM_VERSION=v0.33.0
 # vllm-xpu-kernels pinned base commit (aligned with Dockerfile.dev).
 ARG VLLM_XPU_KERNELS_COMMIT=a6929869587fa6c40dbe393eedc96eeab076bfbb
 # oneDNN 3.12.3 fixes zero-pool pause/resume under native SYCL graph recording.
@@ -63,14 +68,15 @@ RUN git clone --depth 1 --branch "${VLLM_VERSION}" \
 
 WORKDIR /workspace/vllm
 
+# v0.33.0 compiles its .proto files in-process (protox/tonic-prost-build), so
+# no protoc binary is needed; the script was removed from the vLLM tree.
 RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
-    ./tools/install_protoc.sh && \
     python3 -m pip install --no-cache-dir -r requirements/build/rust.txt
 
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
-    bash build_rust.sh
+    bash tools/build_rust.sh
 
 # =========================================================================
 # python-base -- uv, Python and the shared XPU version policy
@@ -113,24 +119,22 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update -y && \
     apt-get install -y --no-install-recommends --fix-missing git ca-certificates
 
-# vLLM v0.26.0 + multi-arc patch + v0.26 compatibility patches.
-# Backport the accepted-count ownership fix from vLLM#51599.
+# vLLM v0.33.0 + consolidated multi-arc patch (reworked for v0.33.0).
+# The patch includes all XPU/ESIMD changes, Qwen4-35B-A3B (qwen4_exp) support,
+# and compatibility fixes (gemma4 graph scalar, XPU memory accounting,
+# XPU allreduce functional, MTP accepted-count ownership).
 FROM source-base AS vllm-source
 ARG VLLM_VERSION
-COPY ./patches/vllm_for_multi_arc.patch ./patches/gemma4_graph_scalar.patch \
-     ./patches/xpu_memory_accounting.patch ./patches/xpu_allreduce_functional.patch \
-     ./patches/vllm_mtp_accepted_count_ownership.patch /tmp/patches/
+COPY ./patches/vllm_for_multi_arc_v0.33.0.patch /tmp/patches/
 RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
     set -eo pipefail && \
     git clone --depth 1 -b "${VLLM_VERSION}" https://github.com/vllm-project/vllm.git /src/vllm && \
     cd /src/vllm && \
-    for patch in vllm_for_multi_arc gemma4_graph_scalar xpu_memory_accounting \
-                 xpu_allreduce_functional vllm_mtp_accepted_count_ownership; do \
-        git apply --check "/tmp/patches/${patch}.patch" && \
-        git apply "/tmp/patches/${patch}.patch" || exit 1; \
-    done && \
+    git apply --check /tmp/patches/vllm_for_multi_arc_v0.33.0.patch && \
+    git apply /tmp/patches/vllm_for_multi_arc_v0.33.0.patch && \
     git diff --check && \
-    sed -i 's/^torch==2.12.0$/torch==2.14.0/' requirements/xpu.txt
+    sed -i 's/^torch==2.12.0$/torch==2.14.0/' requirements/xpu.txt && \
+    sed -i '/^vllm_xpu_kernels/d' requirements/xpu.txt
 
 # vllm-xpu-kernels (patch + pinned commit).
 # analytics-zoo/vllm-xpu-kernels#21, commit 488ad801e0f5b32b56235243d21e3ec57a16a54f.
@@ -149,6 +153,7 @@ RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
     git apply /tmp/patches/vllm_xpu_gdn_mtp_packed_cache.patch && \
     sed -i "s/80afa71049cd69a3df32adcccb623b12cd7baa22/${ONEDNN_COMMIT}/" CMakeLists.txt && \
     sed -i 's/torch == 2.12.0+xpu/torch == 2.14.0+xpu/' pyproject.toml && \
+    sed -i 's/setuptools>=77.0.3,<80.0.0/setuptools>=77.0.3,<81.0.0/' requirements.txt pyproject.toml && \
     sed -i 's/set(CMAKE_CXX_STANDARD 17)/set(CMAKE_CXX_STANDARD 20)/g' cmake/utils.cmake && \
     sed -i 's/ -Werror")/ -Werror -Wno-error=deprecated-this-capture")/' CMakeLists.txt && \
     sed -i 's|^--extra-index-url=https://download.pytorch.org/whl/xpu|# --extra-index-url=https://download.pytorch.org/whl/xpu|' requirements.txt && \
@@ -335,7 +340,7 @@ COPY --from=vllm-source /src/vllm/requirements /lock/vllm-requirements
 RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
     set -eo pipefail && \
     cp /opt/intel-runtime.overrides.txt /lock/ && \
-    sed -i '/^vllm_xpu_kernels @ /d' vllm-requirements/xpu.txt && \
+    sed -i '/^vllm_xpu_kernels/d' vllm-requirements/xpu.txt && \
     uv pip compile runtime_requirements.in \
         --python "${PYTHON_VERSION}" --only-binary :all: --generate-hashes \
         --no-header --output-file runtime-requirements.txt ${LOCK_COMPILE_ARGS}
@@ -353,9 +358,7 @@ ARG LMCACHE_COMMIT
 ARG ESIMD_TORCH_XPU_ARCH_LIST
 COPY ./docker/wheel_manifest.py /opt/build-inputs/
 COPY --from=runtime-lock /lock/runtime-requirements.txt /opt/build-inputs/
-COPY ./patches/vllm_for_multi_arc.patch ./patches/gemma4_graph_scalar.patch \
-     ./patches/xpu_memory_accounting.patch ./patches/xpu_allreduce_functional.patch \
-     ./patches/vllm_mtp_accepted_count_ownership.patch ./patches/vllm_xpu_kernels.patch \
+COPY ./patches/vllm_for_multi_arc_v0.33.0.patch ./patches/vllm_xpu_kernels.patch \
      ./patches/vllm_xpu_gdn_mtp_packed_cache.patch ./patches/kvweave_torch_2_14.patch \
      ./patches/lmcache_kvweave.patch /opt/build-inputs/patches/
 COPY ./custom-esimd-kernels-vllm /opt/build-inputs/custom-esimd-kernels-vllm

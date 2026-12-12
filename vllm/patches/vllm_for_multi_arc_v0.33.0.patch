@@ -14826,6 +14826,32 @@ index ee5c05d0a4..30b5e31ce6 100644
  
          if self.layer_scale:
              if len(hidden_states.shape) == 2:
+diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
+index b5f0f98164..f521acb6b8 100644
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -120,6 +120,10 @@ _TEXT_GENERATION_MODELS = {
+         "vllm.models.qwen4_exp",
+         "Qwen4ExpForCausalLM",
+     ),
++    "Qwen4MoeForCausalLM": (
++        "vllm.models.qwen4_exp",
++        "Qwen4ExpForCausalLM",
++    ),
+     "Glm4ForCausalLM": ("glm4", "Glm4ForCausalLM"),
+     "Glm4MoeForCausalLM": ("glm4_moe", "Glm4MoeForCausalLM"),
+     "Glm4MoeLiteForCausalLM": ("glm4_moe_lite", "Glm4MoeLiteForCausalLM"),
+@@ -623,6 +627,10 @@ _MULTIMODAL_MODELS = {
+         "vllm.models.qwen4_exp",
+         "Qwen4ExpForConditionalGeneration",
+     ),
++    "Qwen4MoeForConditionalGeneration": (
++        "vllm.models.qwen4_exp",
++        "Qwen4ExpForConditionalGeneration",
++    ),
+     "RForConditionalGeneration": ("rvl", "RForConditionalGeneration"),
+     "SkyworkR1VChatModel": ("skyworkr1v", "SkyworkR1VChatModel"),
+     "SmolVLMForConditionalGeneration": ("smolvlm", "SmolVLMForConditionalGeneration"),
 diff --git a/vllm/models/qwen4_exp/__init__.py b/vllm/models/qwen4_exp/__init__.py
 index 9e533e28b4..707235ffe3 100644
 --- a/vllm/models/qwen4_exp/__init__.py
@@ -16782,7 +16808,7 @@ index ce40cc3394..68ae37076c 100644
 -        return True
 +        return os.environ.get("VLLM_XPU_USE_CUSTOM_OP_COLLECTIVES", "1") != "0"
 diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
-index e18fc2753c..0a8190a04b 100644
+index e18fc2753c..7fb9232e41 100644
 --- a/vllm/transformers_utils/config.py
 +++ b/vllm/transformers_utils/config.py
 @@ -142,6 +142,10 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
@@ -16796,6 +16822,25 @@ index e18fc2753c..0a8190a04b 100644
      muse_spark_dspark="MuseSparkDSparkConfig",
      musespark1x_text="MuseSpark1xTextConfig",
      muse_spark_text="MuseSparkTextConfig",
+@@ -408,6 +412,18 @@ class HFConfigParser(ConfigParserBase):
+             }
+             kwargs.setdefault("name_or_path", str(model))
+             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
++        elif model_type == "qwen4_moe":
++            from transformers import Qwen4ExpConfig
++
++            # Temporary adapter until Transformers supports qwen4_moe configs.
++            for section in ("text", "vision"):
++                if f"{section}_config" in config_dict:
++                    config_dict[f"{section}_config"]["model_type"] = (
++                        f"qwen4_exp_{section}"
++                    )
++            config_dict["model_type"] = "qwen4_exp"
++            kwargs.setdefault("name_or_path", str(model))
++            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
+         elif model_type in _ARCHITECTURE_TO_MODEL_TYPE.values():
+             from transformers import CONFIG_MAPPING
+ 
 diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
 index 3042e1f5aa..58ac163450 100644
 --- a/vllm/transformers_utils/configs/__init__.py

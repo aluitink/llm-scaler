@@ -68,14 +68,15 @@ RUN git clone --depth 1 --branch "${VLLM_VERSION}" \
 
 WORKDIR /workspace/vllm
 
+# v0.33.0 compiles its .proto files in-process (protox/tonic-prost-build), so
+# no protoc binary is needed; the script was removed from the vLLM tree.
 RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
-    ./tools/install_protoc.sh && \
     python3 -m pip install --no-cache-dir -r requirements/build/rust.txt
 
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
-    bash build_rust.sh
+    bash tools/build_rust.sh
 
 # =========================================================================
 # python-base -- uv, Python and the shared XPU version policy
@@ -132,7 +133,8 @@ RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
     git apply --check /tmp/patches/vllm_for_multi_arc_v0.33.0.patch && \
     git apply /tmp/patches/vllm_for_multi_arc_v0.33.0.patch && \
     git diff --check && \
-    sed -i 's/^torch==2.12.0$/torch==2.14.0/' requirements/xpu.txt
+    sed -i 's/^torch==2.12.0$/torch==2.14.0/' requirements/xpu.txt && \
+    sed -i '/^vllm_xpu_kernels/d' requirements/xpu.txt
 
 # vllm-xpu-kernels (patch + pinned commit).
 # analytics-zoo/vllm-xpu-kernels#21, commit 488ad801e0f5b32b56235243d21e3ec57a16a54f.
@@ -151,6 +153,7 @@ RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
     git apply /tmp/patches/vllm_xpu_gdn_mtp_packed_cache.patch && \
     sed -i "s/80afa71049cd69a3df32adcccb623b12cd7baa22/${ONEDNN_COMMIT}/" CMakeLists.txt && \
     sed -i 's/torch == 2.12.0+xpu/torch == 2.14.0+xpu/' pyproject.toml && \
+    sed -i 's/setuptools>=77.0.3,<80.0.0/setuptools>=77.0.3,<81.0.0/' requirements.txt pyproject.toml && \
     sed -i 's/set(CMAKE_CXX_STANDARD 17)/set(CMAKE_CXX_STANDARD 20)/g' cmake/utils.cmake && \
     sed -i 's/ -Werror")/ -Werror -Wno-error=deprecated-this-capture")/' CMakeLists.txt && \
     sed -i 's|^--extra-index-url=https://download.pytorch.org/whl/xpu|# --extra-index-url=https://download.pytorch.org/whl/xpu|' requirements.txt && \
@@ -337,7 +340,7 @@ COPY --from=vllm-source /src/vllm/requirements /lock/vllm-requirements
 RUN --mount=type=secret,id=build-ca,target=/etc/ssl/certs/ca-certificates.crt \
     set -eo pipefail && \
     cp /opt/intel-runtime.overrides.txt /lock/ && \
-    sed -i '/^vllm_xpu_kernels @ /d' vllm-requirements/xpu.txt && \
+    sed -i '/^vllm_xpu_kernels/d' vllm-requirements/xpu.txt && \
     uv pip compile runtime_requirements.in \
         --python "${PYTHON_VERSION}" --only-binary :all: --generate-hashes \
         --no-header --output-file runtime-requirements.txt ${LOCK_COMPILE_ARGS}
@@ -355,9 +358,7 @@ ARG LMCACHE_COMMIT
 ARG ESIMD_TORCH_XPU_ARCH_LIST
 COPY ./docker/wheel_manifest.py /opt/build-inputs/
 COPY --from=runtime-lock /lock/runtime-requirements.txt /opt/build-inputs/
-COPY ./patches/vllm_for_multi_arc.patch ./patches/gemma4_graph_scalar.patch \
-     ./patches/xpu_memory_accounting.patch ./patches/xpu_allreduce_functional.patch \
-     ./patches/vllm_mtp_accepted_count_ownership.patch ./patches/vllm_xpu_kernels.patch \
+COPY ./patches/vllm_for_multi_arc_v0.33.0.patch ./patches/vllm_xpu_kernels.patch \
      ./patches/vllm_xpu_gdn_mtp_packed_cache.patch ./patches/kvweave_torch_2_14.patch \
      ./patches/lmcache_kvweave.patch /opt/build-inputs/patches/
 COPY ./custom-esimd-kernels-vllm /opt/build-inputs/custom-esimd-kernels-vllm

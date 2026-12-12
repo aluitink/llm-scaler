@@ -14877,10 +14877,10 @@ index 9e533e28b4..707235ffe3 100644
                  Qwen4ExpForConditionalGeneration,
 diff --git a/vllm/models/qwen4_exp/xpu/__init__.py b/vllm/models/qwen4_exp/xpu/__init__.py
 new file mode 100644
-index 0000000000..6dba6ab6ee
+index 0000000000..1a4a764707
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/xpu/__init__.py
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,29 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Qwen4Exp XPU model variant."""
@@ -14894,6 +14894,8 @@ index 0000000000..6dba6ab6ee
 +    Qwen4ExpSparseMoeBlock,
 +)
 +from .mtp import Qwen4ExpMTP, Qwen4ExpMultiTokenPredictor
++from .ngram_embedding import Qwen4ExpNGramEmbedding
++from .ple_layer import Qwen4ExpPLEGroupedNorm, Qwen4ExpPLELayer
 +
 +__all__ = [
 +    "Qwen4ExpDecoderLayer",
@@ -14903,6 +14905,9 @@ index 0000000000..6dba6ab6ee
 +    "Qwen4ExpModel",
 +    "Qwen4ExpMTP",
 +    "Qwen4ExpMultiTokenPredictor",
++    "Qwen4ExpNGramEmbedding",
++    "Qwen4ExpPLEGroupedNorm",
++    "Qwen4ExpPLELayer",
 +    "Qwen4ExpSparseMoeBlock",
 +]
 diff --git a/vllm/models/qwen4_exp/xpu/hyperconnection.py b/vllm/models/qwen4_exp/xpu/hyperconnection.py
@@ -15199,10 +15204,10 @@ index 0000000000..396787285c
 +]
 diff --git a/vllm/models/qwen4_exp/xpu/model.py b/vllm/models/qwen4_exp/xpu/model.py
 new file mode 100644
-index 0000000000..9cc781d549
+index 0000000000..a7d5a8d32d
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/xpu/model.py
-@@ -0,0 +1,1047 @@
+@@ -0,0 +1,1103 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Inference-only Qwen4Exp model — XPU variant.
@@ -15295,6 +15300,7 @@ index 0000000000..9cc781d549
 +
 +from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 +from .hyperconnection import GatedResidual, HyperConnectionConfig
++from .ple_layer import Qwen4ExpPLELayer
 +
 +# Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 +_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
@@ -15374,8 +15380,22 @@ index 0000000000..9cc781d549
 +        self.use_sequence_parallel = (
 +            vllm_config.parallel_config.use_sequence_parallel_moe
 +        )
-+        # PLE is not yet ported to XPU; skip PLE layers.
-+        self.ple = None
++        self.ple: Qwen4ExpPLELayer | None = None
++        ple_layer_ids = config.ple_layer_ids
++        if (self.layer_idx + 1) in ple_layer_ids:
++            ple_layer_ids_sorted = sorted(set(ple_layer_ids))
++            ple_dense_layer_id_map = {
++                abs_id: idx for idx, abs_id in enumerate(ple_layer_ids_sorted)
++            }
++            ple_dense_layer_id = ple_dense_layer_id_map[self.layer_idx + 1]
++            self.ple = Qwen4ExpPLELayer(
++                config,
++                vllm_config=vllm_config,
++                layer_idx=self.layer_idx,
++                ple_dense_layer_id=ple_dense_layer_id,
++                prefix=f"{prefix}.ple",
++                use_sequence_parallel=self.use_hc_sequence_parallel,
++            )
 +
 +        if layer_type == "linear_attention":
 +            self.linear_attn = QwenGatedDeltaNetAttention(
@@ -15442,9 +15462,23 @@ index 0000000000..9cc781d549
 +        if prev_block_output is None:
 +            assert prev_injection is None
 +        attn_hc = self.attn_hyper_connection
++        if self.ple is not None:
++            # PLE adds directly to the multi-stream state, so pending HC state
++            # must be materialized before the addition.
++            if prev_block_output is not None:
++                hidden_states = attn_hc.combine(
++                    hidden_states, prev_block_output, prev_injection
++                )
++                prev_block_output = prev_injection = None
 +
-+        # PLE is not yet ported to XPU; skip PLE processing.
-+        # (input_ids / query_start_loc / ngram_context are ignored)
++            if input_ids is None or query_start_loc is None or ngram_context is None:
++                raise RuntimeError("PLE inputs were not prepared")
++            hidden_states = self.ple(
++                hidden_states,
++                input_ids,
++                query_start_loc,
++                ngram_context,
++            )
 +
 +        if prev_block_output is not None:
 +            hidden_states, block_input, injection = attn_hc.combine_and_mix(
@@ -15625,6 +15659,21 @@ index 0000000000..9cc781d549
 +    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
 +        return self.embed_tokens(input_ids)
 +
++    @staticmethod
++    def _start_layer_ple_prefetch(
++        layer: nn.Module,
++        input_ids: torch.Tensor | None,
++        query_start_loc: torch.Tensor | None,
++        ngram_context: torch.Tensor | None,
++    ) -> None:
++        """Start a layer's PLE prefetch when the required inputs exist."""
++        ple: Qwen4ExpPLELayer | None = getattr(layer, "ple", None)
++        if ple is None:
++            return
++        if input_ids is None or query_start_loc is None or ngram_context is None:
++            raise RuntimeError("PLE inputs were not prepared")
++        ple.start_prefetch(input_ids, query_start_loc, ngram_context)
++
 +    def forward(
 +        self,
 +        input_ids: torch.Tensor | None,
@@ -15664,11 +15713,23 @@ index 0000000000..9cc781d549
 +        injection = None
 +        last_layer = None
 +        if self.start_layer < self.end_layer:
-+            pass  # PLE prefetch not yet ported to XPU
++            self._start_layer_ple_prefetch(
++                self.layers[self.start_layer],
++                input_ids,
++                query_start_loc,
++                ngram_context,
++            )
 +        for layer_idx, layer in islice(
 +            enumerate(self.layers), self.start_layer, self.end_layer
 +        ):
 +            last_layer = layer
++            if layer_idx + 1 < self.end_layer:
++                self._start_layer_ple_prefetch(
++                    self.layers[layer_idx + 1],
++                    input_ids,
++                    query_start_loc,
++                    ngram_context,
++                )
 +            hidden_states, block_output, injection = layer(
 +                hidden_states=hidden_states,
 +                prev_block_output=block_output,
@@ -15753,12 +15814,12 @@ index 0000000000..9cc781d549
 +            n_shared_experts=1,
 +            ckpt_prefix="mlp.shared_expert",
 +        )
-+        # Skip PLE weights (not yet ported to XPU) and non-persistent state.
++        # Non-persistent PLE state is rebuilt in __init__; skip any ckpt
++        # column for them.
 +        skip_substrs = (
 +            "hashstats_",
 +            "token_lookup",
 +            "hyper_connection_mixer.block_inject_weight",
-+            "ple.",
 +        )
 +        mapper = self.hf_to_vllm_mapper | WeightsMapper(
 +            orig_to_new_substr={substr: None for substr in skip_substrs}
@@ -16252,18 +16313,18 @@ index 0000000000..9cc781d549
 +]
 diff --git a/vllm/models/qwen4_exp/xpu/model_state.py b/vllm/models/qwen4_exp/xpu/model_state.py
 new file mode 100644
-index 0000000000..f816428dc0
+index 0000000000..f909ff7f6c
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/xpu/model_state.py
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,146 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Model-runner state for Qwen4Exp PLE inputs — XPU variant.
 +
-+PLE (n-gram embedding) is not yet ported to XPU. This model state
-+provides the same interface as the NVIDIA variant but skips PLE
-+processing. The ngram_context / query_start_loc inputs are still
-+passed through so the model forward signature stays compatible.
++Adds rollback-safe PLE n-gram context to the model inputs. The
++ngram_context / query_start_loc buffers keep a fixed shape and address as the
++active request count changes between replays, so they are safe to use inside
++captured graph regions.
 +"""
 +
 +from typing import Any
@@ -16279,11 +16340,7 @@ index 0000000000..f816428dc0
 +
 +
 +class Qwen4ExpModelState(MambaHybridModelState):
-+    """Model state for Qwen4Exp on XPU.
-+
-+    PLE n-gram context is not yet supported; the model forward
-+    accepts query_start_loc / ngram_context but ignores them.
-+    """
++    """Add rollback-safe PLE n-gram context to the model inputs."""
 +
 +    def __init__(
 +        self,
@@ -16293,24 +16350,116 @@ index 0000000000..f816428dc0
 +        device: torch.device,
 +    ) -> None:
 +        super().__init__(vllm_config, model, encoder_cache, device)
-+        # PLE is not yet ported to XPU.
-+        self.uses_ngram_embedding = False
-+        self.ngram_context_len = 0
-+        self.ngram_eos_token_id = 0
++        config = self.model_config.hf_text_config
++        self.uses_ngram_embedding = bool(config.ple_layer_ids)
++        if not self.uses_ngram_embedding:
++            self.ngram_context_len = 0
++            self.ngram_eos_token_id = 0
++            return
++
++        self.ngram_context_len = int(config.ngram_size) - 1
++        if self.ngram_context_len <= 0:
++            raise ValueError("N-gram embedding requires context length >= 1.")
++        self.ngram_eos_token_id = int(config.eos_token_id)
++        # PLE runs inside captured regions, so these buffers keep a fixed shape
++        # and address as the active request count changes between replays.
++        self.ngram_context = torch.full(
++            (self.max_num_reqs, self.ngram_context_len),
++            self.ngram_eos_token_id,
++            dtype=torch.int32,
++            device=self.device,
++        )
++        self.ngram_context_offsets = torch.arange(
++            -self.ngram_context_len,
++            0,
++            dtype=torch.int64,
++            device=self.device,
++        )
++        self.ple_query_start_loc = torch.zeros(
++            self.max_num_reqs + 1,
++            dtype=torch.int32,
++            device=self.device,
++        )
++
++    def _prepare_ngram_context(
++        self,
++        input_batch: InputBatch,
++        req_states: RequestState,
++    ) -> torch.Tensor:
++        num_reqs = input_batch.num_reqs
++        context = self.ngram_context
++        context.fill_(self.ngram_eos_token_id)
++        if num_reqs == 0:
++            return context
++
++        request_indices = input_batch.idx_mapping[:num_reqs].long()
++        context_end = req_states.num_computed_tokens.gpu[request_indices].long()
++        token_indices = context_end.unsqueeze(1) + self.ngram_context_offsets
++        valid_tokens = token_indices >= 0
++        token_indices.clamp_min_(0)
++        context_tokens = req_states.all_token_ids.gpu[
++            request_indices.unsqueeze(1), token_indices
++        ]
++        context[:num_reqs].copy_(
++            torch.where(
++                valid_tokens,
++                context_tokens,
++                context_tokens.new_full((), self.ngram_eos_token_id),
++            )
++        )
++        return context
 +
 +    def prepare_inputs(
 +        self,
 +        input_batch: InputBatch,
 +        req_states: RequestState,
 +    ) -> dict[str, Any]:
-+        return super().prepare_inputs(input_batch, req_states)
++        model_inputs = super().prepare_inputs(input_batch, req_states)
++        if not self.uses_ngram_embedding:
++            return model_inputs
++
++        num_reqs_padded = input_batch.num_reqs_after_padding
++        query_start_loc = self.ple_query_start_loc
++        query_start_loc[: num_reqs_padded + 1].copy_(input_batch.query_start_loc)
++        # Represent unused capacity as trailing zero-length requests.
++        query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
++        ngram_context = self._prepare_ngram_context(input_batch, req_states)
++        model_inputs.update(
++            query_start_loc=query_start_loc,
++            ngram_context=ngram_context,
++        )
++        return model_inputs
 +
 +    def prepare_dummy_inputs(
 +        self,
 +        num_reqs: int,
 +        num_tokens: int,
 +    ) -> dict[str, Any]:
-+        return super().prepare_dummy_inputs(num_reqs, num_tokens)
++        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
++        if not self.uses_ngram_embedding:
++            return model_inputs
++
++        query_start_loc = self.ple_query_start_loc
++        query_start_loc[0] = 0
++        tokens_per_req, num_extra_tokens = divmod(num_tokens, num_reqs)
++        query_lens = torch.full(
++            (num_reqs,),
++            tokens_per_req,
++            dtype=query_start_loc.dtype,
++            device=query_start_loc.device,
++        )
++        if num_extra_tokens > 0:
++            query_lens[-num_extra_tokens:] += 1
++        torch.cumsum(query_lens, dim=0, out=query_start_loc[1 : num_reqs + 1])
++        query_start_loc[num_reqs + 1 :].fill_(num_tokens)
++
++        ngram_context = self.ngram_context
++        ngram_context.fill_(self.ngram_eos_token_id)
++        model_inputs.update(
++            query_start_loc=query_start_loc,
++            ngram_context=ngram_context,
++        )
++        return model_inputs
 +
 +
 +__all__ = ["Qwen4ExpModelState"]
@@ -16755,6 +16904,1036 @@ index 0000000000..ca45afefb4
 +
 +
 +__all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
+diff --git a/vllm/models/qwen4_exp/xpu/ngram_embedding.py b/vllm/models/qwen4_exp/xpu/ngram_embedding.py
+new file mode 100644
+index 0000000000..cbceb3a1f4
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ngram_embedding.py
+@@ -0,0 +1,528 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Qwen4Exp n-gram embeddings with device and pinned-host storage (XPU)."""
++
++from collections.abc import Generator, Iterable
++from contextlib import contextmanager, nullcontext
++
++import torch
++from torch import nn
++from transformers import Qwen4ExpTextConfig
++
++from vllm.config import get_current_vllm_config
++from vllm.device_allocator.alloc_conf import set_alloc_conf
++from vllm.distributed import get_etp_group, get_tp_group
++from vllm.logger import init_logger
++from vllm.model_executor.layers.quantization.base_config import (
++    QuantizationConfig,
++)
++from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
++from vllm.model_executor.models.utils import AutoWeightsLoader
++from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
++from vllm.utils.math_utils import round_up
++
++from ..common.ngram_embedding import (
++    Qwen4ExpPLEDeviceEmbedding,
++    Qwen4ExpPLEEmbedding,
++    Qwen4ExpPLEEmbeddingMethod,
++    Qwen4ExpPLEFp8EmbeddingMethod,
++    Qwen4ExpPLENvFp4EmbeddingMethod,
++    Qwen4ExpPLEPinnedHostEmbedding,
++    Qwen4ExpPLEUnquantizedEmbeddingMethod,
++)
++from ..common.ops.ple import ple_ngram_ids
++
++logger = init_logger(__name__)
++
++__all__ = [
++    "Qwen4ExpPLEDeviceEmbedding",
++    "Qwen4ExpPLEEmbedding",
++    "Qwen4ExpPLEEmbeddingMethod",
++    "Qwen4ExpPLEFp8EmbeddingMethod",
++    "Qwen4ExpPLENvFp4EmbeddingMethod",
++    "Qwen4ExpPLEPinnedHostEmbedding",
++    "Qwen4ExpPLEUnquantizedEmbeddingMethod",
++    "Qwen4ExpNGramEmbedding",
++]
++
++_PINNED_ROUND_THRESHOLD = "pinned_max_round_threshold_mb"
++
++
++@contextmanager
++def _exact_size_pinned_allocations() -> Generator[None, None, None]:
++    """Allocate pinned host blocks above 1 GiB at their exact size, then
++    restore the allocator config. Torch rounds pinned blocks up to a power of
++    two by default. A threshold the user set is kept."""
++    conf = torch._C._accelerator_getAllocatorSettings()
++    fields = [field for field in conf.split(",") if field]
++    if any(field.partition(":")[0] == _PINNED_ROUND_THRESHOLD for field in fields):
++        yield
++        return
++    set_alloc_conf(",".join([*fields, f"{_PINNED_ROUND_THRESHOLD}:1024"]))
++    try:
++        yield
++    finally:
++        set_alloc_conf(conf)
++
++
++class Qwen4ExpNGramEmbedding(nn.Module):
++    _MASK64 = (1 << 64) - 1
++    _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
++    _SPLITMIX_M1 = 0xBF58476D1CE4E5B9
++    _SPLITMIX_M2 = 0x94D049BB133111EB
++    _PLE_LAYER_PRIME = 10007
++
++    @classmethod
++    def _splitmix64(cls, value: int) -> int:
++        """Mix an integer into a deterministic unsigned 64-bit value."""
++        value = (value + cls._SPLITMIX_GAMMA) & cls._MASK64
++        value = ((value ^ (value >> 30)) * cls._SPLITMIX_M1) & cls._MASK64
++        value = ((value ^ (value >> 27)) * cls._SPLITMIX_M2) & cls._MASK64
++        return (value ^ (value >> 31)) & cls._MASK64
++
++    @staticmethod
++    def _is_prime_64(value: int) -> bool:
++        """Return whether a 64-bit integer is prime."""
++        if value < 2:
++            return False
++        for prime in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
++            if value % prime == 0:
++                return value == prime
++        exponent = value - 1
++        shifts = 0
++        while exponent % 2 == 0:
++            exponent //= 2
++            shifts += 1
++        for base in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
++            if base % value == 0:
++                continue
++            witness = pow(base, exponent, value)
++            if witness in (1, value - 1):
++                continue
++            for _ in range(shifts - 1):
++                witness = pow(witness, 2, value)
++                if witness == value - 1:
++                    break
++            else:
++                return False
++        return True
++
++    @classmethod
++    def _nth_prime_after(cls, start: int, count: int) -> int:
++        """Return the ``count``-th prime strictly greater than ``start``."""
++        prime = int(start)
++        for _ in range(count):
++            candidate = prime + 1
++            if candidate <= 2:
++                prime = 2
++                continue
++            if candidate % 2 == 0:
++                candidate += 1
++            while not cls._is_prime_64(candidate):
++                candidate += 2
++            prime = candidate
++        return prime
++
++    @classmethod
++    def _make_layer_multipliers(
++        cls,
++        *,
++        ngram_size: int,
++        unigram_vocab_size: int,
++        seed: int,
++        ple_dense_layer_id: int,
++    ) -> list[int]:
++        """Build deterministic hash multipliers for one PLE layer."""
++        max_multiplier = ((1 << 63) - 1) // unigram_vocab_size
++        half_bound = max(1, max_multiplier // 2)
++        base_seed = seed + cls._PLE_LAYER_PRIME * ple_dense_layer_id
++        multipliers = []
++        for index in range(ngram_size):
++            value = base_seed + cls._SPLITMIX_GAMMA * (index + 1)
++            multipliers.append(2 * (cls._splitmix64(value) % half_bound) + 1)
++        return multipliers
++
++    @classmethod
++    def _make_vocab_layout(
++        cls,
++        *,
++        ngram_vocab_size_base: int,
++        ngram_heads: int,
++        ple_dense_layer_id: int,
++    ) -> tuple[list[int], list[int], int]:
++        """Build per-head vocabulary sizes, offsets, and total row count."""
++        sizes: list[int] = []
++        offsets: list[int] = []
++        offset = 0
++        for local_head in range(ngram_heads):
++            global_head = ple_dense_layer_id * ngram_heads + local_head
++            size = cls._nth_prime_after(ngram_vocab_size_base - 1, global_head + 1)
++            sizes.append(size)
++            offsets.append(offset)
++            offset += size
++        return sizes, offsets, offset
++
++    def __init__(
++        self,
++        config: Qwen4ExpTextConfig,
++        embedding_dim: int,
++        ple_dense_layer_id: int,
++        max_total_tokens: int,
++        *,
++        data_parallel_rank: int,
++        prefix: str,
++        quant_config: QuantizationConfig | None = None,
++        params_dtype: torch.dtype | None = None,
++        use_sequence_parallel: bool = False,
++    ) -> None:
++        super().__init__()
++        self.use_sequence_parallel = use_sequence_parallel
++        self.embedding_dim = embedding_dim
++        self.ngram_size = int(config.ngram_size)
++        self.heads_per_ngram = int(config.heads_per_ngram)
++        self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
++        if self.ngram_size < 2:
++            raise ValueError(f"ngram_size must be >= 2, got {self.ngram_size}")
++        if self.heads_per_ngram <= 0:
++            raise ValueError(f"heads_per_ngram must be > 0, got {self.heads_per_ngram}")
++        if embedding_dim % self.ngram_heads:
++            raise ValueError(
++                "ple_embed_dim must be divisible by total ngram heads: "
++                f"{embedding_dim} % {self.ngram_heads} != 0"
++            )
++        self.head_dim = embedding_dim // self.ngram_heads
++        self.eos_token_id = int(config.eos_token_id)
++        self.unigram_vocab_size = int(config.vocab_size)
++        self.split_ngram_parts = int(getattr(config, "split_ngram_parts", 512))
++        if self.split_ngram_parts <= 0:
++            raise ValueError("split_ngram_parts must be positive")
++
++        multipliers = self._make_layer_multipliers(
++            ngram_size=self.ngram_size,
++            unigram_vocab_size=self.unigram_vocab_size,
++            seed=int(getattr(config, "seed", 1234)),
++            ple_dense_layer_id=ple_dense_layer_id,
++        )
++        self.register_buffer(
++            "layer_multipliers",
++            torch.tensor(multipliers, dtype=torch.long),
++            persistent=True,
++        )
++
++        sizes, offsets, total_vocab_size = self._make_vocab_layout(
++            ngram_vocab_size_base=int(config.ngram_vocab_size_base),
++            ngram_heads=self.ngram_heads,
++            ple_dense_layer_id=ple_dense_layer_id,
++        )
++        self.register_buffer(
++            "ngram_heads_vocab_sizes",
++            torch.tensor(sizes, dtype=torch.long),
++            persistent=True,
++        )
++        self.register_buffer(
++            "ngram_heads_offsets",
++            torch.tensor(offsets, dtype=torch.long),
++            persistent=True,
++        )
++        divisor = int(config.make_ngram_vocab_size_divisible_by)
++        padded_vocab_size = round_up(total_vocab_size, divisor)
++        embedding_prefix = f"{prefix}.ngram_embedding"
++        embedding_quant_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
++            quant_config,
++            embedding_prefix,
++            getattr(config, "ple_embedding_dtype", None),
++        )
++        if params_dtype is None:
++            params_dtype = torch.get_default_dtype()
++        engram_config = get_current_vllm_config().engram_config
++        embedding_cls = (
++            Qwen4ExpPLEPinnedHostEmbedding
++            if engram_config is not None and engram_config.cpu_offload
++            else Qwen4ExpPLEDeviceEmbedding
++        )
++        # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
++        self.use_reduce_scatter = (
++            self.use_sequence_parallel
++            and get_etp_group().world_size == get_tp_group().world_size
++        )
++        with (
++            _exact_size_pinned_allocations()
++            if issubclass(embedding_cls, Qwen4ExpPLEPinnedHostEmbedding)
++            else nullcontext()
++        ):
++            self.ngram_embedding = embedding_cls(
++                padded_vocab_size,
++                self.head_dim,
++                params_dtype=params_dtype,
++                padding_size=divisor,
++                prefix=embedding_prefix,
++                embedding_method=embedding_quant_method,
++                num_ngram_heads=self.ngram_heads,
++                max_total_tokens=max_total_tokens,
++                data_parallel_rank=data_parallel_rank,
++                reduce_results=not self.use_reduce_scatter,
++            )
++        if self.ngram_embedding.supports_prefetch:
++            # The side-stream lookup outlives eager-break args, whose
++            # graph-pool storage later segments may reuse.
++            self._prefetch_ids = torch.empty(
++                max_total_tokens, self.ngram_heads, dtype=torch.long
++            )
++        weight = self.ngram_embedding.weight
++        logger.info(
++            "Initialized PLE embedding %s: "
++            "quantization_config=%s, quantization_method=%s, "
++            "weight_dtype=%s, weight_device=%s, pinned=%s",
++            embedding_prefix,
++            type(quant_config).__name__,
++            type(embedding_quant_method).__name__,
++            weight.dtype,
++            weight.device,
++            weight.is_pinned(),
++        )
++
++    @staticmethod
++    def _shift_precompute(
++        tokens: torch.Tensor, eos_token_id: int
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        if tokens.dim() != 2:
++            raise ValueError("tokens must be a 2D tensor")
++        batch_size, seq_len = tokens.shape
++        positions = torch.arange(seq_len, device=tokens.device, dtype=torch.int64)
++        eos_positions = torch.where(tokens == eos_token_id, positions, -1)
++        previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
++        previous_eos = torch.cat(
++            [
++                eos_positions.new_full((batch_size, 1), -1),
++                previous_eos_inclusive[:, :-1],
++            ],
++            dim=1,
++        )
++        return positions, positions.unsqueeze(0) - previous_eos - 1
++
++    @staticmethod
++    def _shift_apply(
++        tokens: torch.Tensor,
++        positions: torch.Tensor,
++        position_in_segment: torch.Tensor,
++        shift: int,
++        eos_token_id: int,
++    ) -> torch.Tensor:
++        if shift == 0:
++            return tokens
++        source = positions - shift
++        gather_indices = source.clamp_min(0).unsqueeze(0).expand(tokens.shape[0], -1)
++        shifted = tokens.gather(1, gather_indices)
++        valid = (source.unsqueeze(0) >= 0) & (position_in_segment >= shift)
++        return torch.where(valid, shifted, tokens.new_full((), eos_token_id))
++
++    def compute_ngram_ids(
++        self,
++        input_ids: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        ngram_context: torch.Tensor,
++        output: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        """Compute n-gram embedding indices for the current request layout."""
++        input_ids = input_ids.reshape(-1)
++        num_reqs = query_start_loc.numel() - 1
++        num_tokens = input_ids.shape[0]
++
++        if input_ids.is_cuda:
++            return ple_ngram_ids(
++                input_ids=input_ids,
++                query_start_loc=query_start_loc,
++                ngram_context=ngram_context,
++                layer_multipliers=self.layer_multipliers,
++                ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
++                ngram_heads_offsets=self.ngram_heads_offsets,
++                eos_token_id=self.eos_token_id,
++                heads_per_ngram=self.heads_per_ngram,
++                output=output,
++            )
++        input_ids = input_ids.long()
++        query_start_loc = query_start_loc.long()
++        positions = torch.arange(num_tokens, device=input_ids.device, dtype=torch.int64)
++        packed = torch.full(
++            (num_reqs, num_tokens),
++            self.eos_token_id,
++            device=input_ids.device,
++            dtype=torch.int64,
++        )
++        request_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
++        request_indices.clamp_(max=num_reqs - 1)
++        columns = (positions - query_start_loc[request_indices]).clamp(
++            0, packed.shape[1] - 1
++        )
++        packed[request_indices, columns] = input_ids
++        ngram_context = ngram_context[:num_reqs].to(
++            device=input_ids.device, dtype=torch.long
++        )
++
++        context = torch.cat([ngram_context, packed], dim=-1)
++        positions_2d, position_in_segment = self._shift_precompute(
++            context, self.eos_token_id
++        )
++        shifted = [context]
++        for shift in range(1, self.ngram_size):
++            shifted.append(
++                self._shift_apply(
++                    context,
++                    positions_2d,
++                    position_in_segment,
++                    shift,
++                    self.eos_token_id,
++                )
++            )
++        adjusted_columns = columns + self.ngram_size - 1
++        id_blocks = []
++        for ngram in range(2, self.ngram_size + 1):
++            start = (ngram - 2) * self.heads_per_ngram
++            end = start + self.heads_per_ngram
++            mixed = shifted[0] * self.layer_multipliers[0]
++            for index in range(1, ngram):
++                mixed = torch.bitwise_xor(
++                    mixed, shifted[index] * self.layer_multipliers[index]
++                )
++            sizes = self.ngram_heads_vocab_sizes[start:end]
++            offsets = self.ngram_heads_offsets[start:end]
++            ids = torch.remainder(mixed.unsqueeze(-1), sizes) + offsets
++            id_blocks.append(ids[request_indices, adjusted_columns])
++        return torch.cat(id_blocks, dim=-1)
++
++    def _sp_shard_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
++        """Shard embedding token rows, optionally reducing vocabulary contributions."""
++        # Each embedding element has one vocabulary owner, including FP8 bytes.
++        output_dtype = embeddings.dtype
++        if is_fp8(embeddings):
++            embeddings = embeddings.view(torch.int8)
++        if self.use_reduce_scatter:
++            embeddings = sp_reduce_scatter(embeddings)
++        else:
++            embeddings = sp_shard(embeddings)
++        return embeddings.view(output_dtype)
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        input_ids: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        ngram_context: torch.Tensor,
++    ) -> torch.Tensor:
++        """Return full embeddings or a token shard after combining vocabulary owners."""
++        embedding = self.ngram_embedding
++        if embedding.supports_prefetch:
++            # Prefetch contains full tokens even when hidden states are sharded.
++            embeddings = embedding.finalize_prefetch(total_tokens=input_ids.shape[0])
++        else:
++            ngram_ids = self.compute_ngram_ids(
++                input_ids, query_start_loc, ngram_context
++            )
++            embeddings = embedding(ngram_ids).flatten(-2)
++        if not self.use_sequence_parallel:
++            return embeddings
++        return self._sp_shard_embeddings(embeddings)
++
++    def start_prefetch(
++        self,
++        input_ids: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        ngram_context: torch.Tensor,
++    ) -> None:
++        """Start the pinned lookup while the preceding decoder layer runs."""
++        embedding = self.ngram_embedding
++        if not embedding.supports_prefetch:
++            return
++        ngram_ids = self.compute_ngram_ids(
++            input_ids,
++            query_start_loc,
++            ngram_context,
++            output=self._prefetch_ids[: input_ids.numel()],
++        )
++        embedding.start_prefetch(ngram_ids)
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        """Load hash buffers and checkpoint-split embedding rows."""
++        persistent_buffers = {
++            "layer_multipliers": self.layer_multipliers,
++            "ngram_heads_offsets": self.ngram_heads_offsets,
++            "ngram_heads_vocab_sizes": self.ngram_heads_vocab_sizes,
++        }
++        loaded: set[str] = set()
++        regular_weights: list[tuple[str, torch.Tensor]] = []
++        shard_prefix = "ngram_embedding.shard_"
++        embedding = self.ngram_embedding
++        method = getattr(embedding, "embedding_method", None)
++        nvfp4_method = (
++            method if isinstance(method, Qwen4ExpPLENvFp4EmbeddingMethod) else None
++        )
++        # NVFP4 tables split their block scales into shards like the rows.
++        shard_parameters = ("weight", "weight_scale") if nvfp4_method else ("weight",)
++        shard_size = (
++            embedding.org_vocab_size + self.split_ngram_parts - 1
++        ) // self.split_ngram_parts
++
++        for name, loaded_weight in weights:
++            leaf_name = name.rsplit(".", 1)[-1]
++            if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
++                continue
++            if name in persistent_buffers:
++                buffer = persistent_buffers[name]
++                if buffer.shape != loaded_weight.shape:
++                    raise ValueError(
++                        f"Shape mismatch for {name}: expected "
++                        f"{tuple(buffer.shape)}, got {tuple(loaded_weight.shape)}"
++                    )
++                buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
++                loaded.add(name)
++                continue
++            if name.startswith(shard_prefix):
++                shard_text, _, suffix = name[len(shard_prefix) :].partition(".")
++                if not shard_text.isdigit() or suffix not in shard_parameters:
++                    regular_weights.append((name, loaded_weight))
++                    continue
++                shard_index = int(shard_text)
++                if shard_index >= self.split_ngram_parts:
++                    raise ValueError(
++                        f"PLE embedding shard index {shard_index} exceeds "
++                        f"split_ngram_parts={self.split_ngram_parts}"
++                    )
++                checkpoint_start = shard_index * shard_size
++                expected_rows = max(
++                    0,
++                    min(shard_size, embedding.org_vocab_size - checkpoint_start),
++                )
++                parameter = getattr(embedding, suffix)
++                expected_shape = (expected_rows, parameter.shape[1])
++                if tuple(loaded_weight.shape) != expected_shape:
++                    raise ValueError(
++                        f"Shape mismatch for PLE embedding shard {shard_index} "
++                        f"{suffix}: expected {expected_shape}, got "
++                        f"{tuple(loaded_weight.shape)}"
++                    )
++                # A cast would silently reinterpret packed E2M1 bytes.
++                if nvfp4_method is not None and loaded_weight.dtype != parameter.dtype:
++                    raise ValueError(
++                        f"NVFP4 PLE shard {shard_index} {suffix} requires "
++                        f"{parameter.dtype}, got {loaded_weight.dtype}"
++                    )
++                parameter.weight_loader(
++                    parameter,
++                    loaded_weight,
++                    checkpoint_start=checkpoint_start,
++                )
++                loaded.add(f"ngram_embedding.{suffix}")
++                continue
++            if nvfp4_method is not None and name in (
++                "ngram_embedding.weight",
++                "ngram_embedding.weight_scale",
++            ):
++                raise ValueError(
++                    f"NVFP4 PLE tables must be stored as {shard_prefix}<i>.weight "
++                    f"and {shard_prefix}<i>.weight_scale shards, got unsharded {name}"
++                )
++            regular_weights.append((name, loaded_weight))
++
++        if regular_weights:
++            loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
++        return loaded
+diff --git a/vllm/models/qwen4_exp/xpu/ple_layer.py b/vllm/models/qwen4_exp/xpu/ple_layer.py
+new file mode 100644
+index 0000000000..e3d789997a
+--- /dev/null
++++ b/vllm/models/qwen4_exp/xpu/ple_layer.py
+@@ -0,0 +1,490 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""XPU-resident Qwen4Exp position-learning enhancement layers."""
++
++from collections.abc import Sequence
++from dataclasses import replace
++
++import torch
++from torch import nn
++from transformers import Qwen4ExpTextConfig
++
++from vllm.compilation.breakable_cudagraph import eager_break_during_capture
++from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
++from vllm.forward_context import get_forward_context
++from vllm.model_executor.layers.linear import MergedColumnParallelLinear
++from vllm.model_executor.layers.mamba.abstract import (
++    MambaBase,
++    get_mamba_prefill_checkpoint_alignment,
++    get_mamba_prefill_checkpoint_grid,
++)
++from vllm.model_executor.layers.mamba.checkpoint import (
++    MambaPrefillCheckpointExporter,
++)
++from vllm.model_executor.layers.mamba.mamba_utils import (
++    MambaStateDtypeCalculator,
++    MambaStateShapeCalculator,
++    is_conv_state_dim_first,
++)
++from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
++from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
++from vllm.v1.attention.backends.short_conv_attn import (
++    PleShortConvAttentionBackend,
++    PleShortConvAttentionMetadata,
++)
++from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
++
++from ..common.ops.ple import ple_conv, ple_gate
++from .ngram_embedding import Qwen4ExpNGramEmbedding
++
++
++class Qwen4ExpPLEGroupedNorm(nn.Module):
++    def __init__(
++        self,
++        hidden_size: int,
++        eps: float,
++        group_size: int | None,
++        dtype: torch.dtype | None,
++    ) -> None:
++        super().__init__()
++        if group_size is not None and hidden_size % group_size:
++            raise ValueError(
++                f"hidden_size ({hidden_size}) must be divisible by "
++                f"group_size ({group_size})"
++            )
++        self.eps = eps
++        self.group_size = group_size
++        self.weight = nn.Parameter(torch.zeros(hidden_size, dtype=dtype))
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        input_dtype = hidden_states.dtype
++        hidden_states = hidden_states.float()
++        if self.group_size is None:
++            variance = hidden_states.square().mean(dim=-1, keepdim=True)
++            normalized = hidden_states * torch.rsqrt(variance + self.eps)
++        else:
++            grouped = hidden_states.unflatten(
++                -1, (hidden_states.shape[-1] // self.group_size, self.group_size)
++            )
++            variance = grouped.square().mean(dim=-1, keepdim=True)
++            normalized = (grouped * torch.rsqrt(variance + self.eps)).flatten(-2)
++        return (normalized * (1.0 + self.weight.float())).to(input_dtype)
++
++
++class Qwen4ExpPLELayer(nn.Module, MambaBase):
++    def __init__(
++        self,
++        config: Qwen4ExpTextConfig,
++        vllm_config: VllmConfig,
++        layer_idx: int = 0,
++        ple_dense_layer_id: int | None = None,
++        prefix: str = "",
++        use_sequence_parallel: bool = False,
++    ) -> None:
++        super().__init__()
++        self.use_sequence_parallel = use_sequence_parallel
++        model_config = vllm_config.model_config
++        cache_config = vllm_config.cache_config
++        quant_config = vllm_config.quant_config
++        self.model_config: ModelConfig = model_config
++        self.cache_config: CacheConfig = cache_config
++        self.layer_idx = layer_idx
++        self.ple_dense_layer_id = (
++            int(ple_dense_layer_id)
++            if ple_dense_layer_id is not None
++            else int(layer_idx)
++        )
++        self.prefix = prefix
++        self.hidden_size = int(config.hidden_size)
++        self.hc_count = config.hc_count
++        self.hc_hidden_size = self.hidden_size * self.hc_count
++        self.conv_kernel_size = int(config.ple_conv_kernel_size)
++        self.short_conv_dilation = int(config.ngram_size)
++        self.conv_state_len = (self.conv_kernel_size - 1) * self.short_conv_dilation
++        # The conv window ending at a checkpoint is a copy of its last inputs.
++        self._checkpoint_exporter = MambaPrefillCheckpointExporter(
++            state_len=self.conv_state_len
++        )
++        self.num_spec_tokens = vllm_config.num_speculative_tokens
++        self.activation = "silu"
++        self.ple_embedding = Qwen4ExpNGramEmbedding(
++            config,
++            int(config.ple_embed_dim),
++            self.ple_dense_layer_id,
++            vllm_config.scheduler_config.max_num_batched_tokens,
++            data_parallel_rank=vllm_config.parallel_config.data_parallel_rank,
++            prefix=f"{prefix}.ple_embedding",
++            quant_config=quant_config,
++            params_dtype=model_config.dtype,
++            use_sequence_parallel=self.use_sequence_parallel,
++        )
++        # Projection weights stay replicated even when their token rows are sharded.
++        self.kv_proj = MergedColumnParallelLinear(
++            int(config.ple_embed_dim),
++            [self.hc_hidden_size, self.hidden_size],
++            bias=False,
++            params_dtype=model_config.dtype,
++            quant_config=quant_config,
++            prefix=f"{prefix}.kv_proj",
++            disable_tp=True,
++        )
++        norm_args = (
++            self.hc_hidden_size,
++            config.rms_norm_eps,
++            self.hidden_size,
++            model_config.dtype,
++        )
++        self.norm_key = Qwen4ExpPLEGroupedNorm(*norm_args)
++        self.norm_query = Qwen4ExpPLEGroupedNorm(*norm_args)
++        self.norm_conv = Qwen4ExpPLEGroupedNorm(*norm_args)
++        self.conv1d = nn.Conv1d(
++            self.hc_hidden_size,
++            self.hc_hidden_size,
++            self.conv_kernel_size,
++            groups=self.hc_hidden_size,
++            padding=self.conv_state_len,
++            dilation=self.short_conv_dilation,
++            bias=False,
++            dtype=model_config.dtype,
++        )
++        nn.init.zeros_(self.conv1d.weight)
++        self.conv1d.weight._no_reinit = True
++        self.kv_cache = (torch.tensor([]),)
++        compilation_config = get_current_vllm_config().compilation_config
++        if prefix in compilation_config.static_forward_context:
++            raise ValueError(f"Duplicate layer name: {prefix}")
++        compilation_config.static_forward_context[prefix] = self
++
++    def _dequantize_embeddings(
++        self,
++        embeddings: torch.Tensor,
++        output_dtype: torch.dtype,
++    ) -> torch.Tensor:
++        """Dequantize PLE lookup output."""
++        return self.ple_embedding.ngram_embedding.dequantize(
++            embeddings,
++            output_dtype,
++        )
++
++    def start_prefetch(
++        self,
++        input_ids: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        ngram_context: torch.Tensor,
++    ) -> None:
++        """Start the pinned PLE lookup while the preceding decoder layer runs."""
++        self.ple_embedding.start_prefetch(input_ids, query_start_loc, ngram_context)
++
++    @property
++    def mamba_type(self) -> MambaAttentionBackendEnum:
++        return MambaAttentionBackendEnum.SHORT_CONV
++
++    @property
++    def is_kv_cache_tp_replicated(self) -> bool:
++        return True
++
++    def get_attn_backend(self) -> type[PleShortConvAttentionBackend]:
++        return PleShortConvAttentionBackend
++
++    def get_state_dtype(self) -> tuple[torch.dtype, ...]:
++        return MambaStateDtypeCalculator.short_conv_state_dtype(
++            self.model_config.dtype, self.cache_config.mamba_cache_dtype
++        )
++
++    def get_state_shape(self) -> Sequence[tuple[int, ...]]:
++        return MambaStateShapeCalculator.short_conv_state_shape(
++            tp_world_size=1,
++            intermediate_size=self.hc_hidden_size,
++            conv_kernel=self.conv_state_len + 1,
++            num_spec=self.num_spec_tokens,
++        )
++
++    def get_prefill_checkpoint_alignment(self) -> int | None:
++        return 1 if self.cache_config.mamba_cache_mode == "align" else None
++
++    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
++        spec = super().get_kv_cache_spec(vllm_config)
++        # The scheduler takes internal checkpoints only when every Mamba layer
++        # can export them.
++        if (
++            self.get_prefill_checkpoint_alignment() is None
++            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
++            or not isinstance(spec, MambaSpec)
++        ):
++            return spec
++        grid = get_mamba_prefill_checkpoint_grid(vllm_config)
++        # Offsets are multiples of the grid, so the window holds only inputs.
++        assert grid >= self.conv_state_len
++        return replace(
++            spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=grid
++        )
++
++    def _short_conv_dilated_dispatch(
++        self,
++        inputs: torch.Tensor,
++        residual: torch.Tensor,
++        outer_residual: torch.Tensor | None,
++        metadata: PleShortConvAttentionMetadata,
++        conv_state: torch.Tensor,
++        conv_weights: torch.Tensor,
++    ) -> None:
++        num_prefills = metadata.num_prefills
++        num_decodes = metadata.num_decodes
++        num_decode_tokens = metadata.num_decode_tokens
++        num_prefill_tokens = metadata.num_prefill_tokens
++        has_prefill = num_prefills > 0
++        has_decode = num_decodes > 0
++        has_spec = metadata.spec_sequence_masks is not None
++        has_non_spec = has_prefill or has_decode
++        inputs = inputs[: metadata.num_actual_tokens]
++        residual = residual[: metadata.num_actual_tokens]
++        if outer_residual is not None:
++            outer_residual = outer_residual[: metadata.num_actual_tokens]
++
++        spec_token_indices = None
++        non_spec_token_indices = None
++        if has_spec and has_non_spec:
++            assert metadata.spec_token_indx is not None
++            assert metadata.non_spec_token_indx is not None
++            spec_token_indices = metadata.spec_token_indx
++            non_spec_token_indices = metadata.non_spec_token_indx
++
++        if has_spec:
++            assert metadata.spec_state_indices_tensor is not None
++            query_start_loc = metadata.spec_query_start_loc
++            num_accepted_tokens = metadata.num_accepted_tokens
++            assert query_start_loc is not None
++            assert num_accepted_tokens is not None
++            spec_state_indices = metadata.spec_state_indices_tensor[
++                : metadata.num_spec_decodes
++            ]
++            # Mixed batches stay in their original row order; the kernels map
++            # logical spec/non-spec rows instead of materializing both groups.
++            ple_conv(
++                inputs=inputs,
++                residual=residual,
++                conv_state=conv_state,
++                conv_weights=conv_weights,
++                state_indices=spec_state_indices,
++                outer_residual=outer_residual,
++                mode="spec",
++                dilation=self.short_conv_dilation,
++                query_start_loc=query_start_loc,
++                num_accepted_tokens=num_accepted_tokens,
++                spec_query_len=metadata.spec_query_len,
++                token_indices=spec_token_indices,
++            )
++
++        if not has_non_spec:
++            return
++
++        state_indices = metadata.state_indices_tensor
++        assert state_indices is not None
++        if has_prefill:
++            state_indices_d, state_indices_p = torch.split(
++                state_indices, [num_decodes, num_prefills], dim=0
++            )
++            if non_spec_token_indices is None:
++                inputs_d, inputs_p = torch.split(
++                    inputs, [num_decode_tokens, num_prefill_tokens], dim=0
++                )
++                residual_d, residual_p = torch.split(
++                    residual, [num_decode_tokens, num_prefill_tokens], dim=0
++                )
++                outer_residual_d: torch.Tensor | None = None
++                outer_residual_p: torch.Tensor | None = None
++                if outer_residual is not None:
++                    outer_residual_d, outer_residual_p = torch.split(
++                        outer_residual,
++                        [num_decode_tokens, num_prefill_tokens],
++                        dim=0,
++                    )
++                token_indices_d = None
++                token_indices_p = None
++            else:
++                inputs_d = inputs_p = inputs
++                residual_d = residual_p = residual
++                outer_residual_d = outer_residual_p = outer_residual
++                token_indices_d, token_indices_p = torch.split(
++                    non_spec_token_indices,
++                    [num_decode_tokens, num_prefill_tokens],
++                    dim=0,
++                )
++
++            if has_decode:
++                ple_conv(
++                    inputs=inputs_d,
++                    residual=residual_d,
++                    conv_state=conv_state,
++                    conv_weights=conv_weights,
++                    state_indices=state_indices_d,
++                    outer_residual=outer_residual_d,
++                    mode="decode",
++                    dilation=self.short_conv_dilation,
++                    has_initial_states=metadata.has_initial_states_d,
++                    token_indices=token_indices_d,
++                )
++
++            query_start_loc = metadata.query_start_loc_p
++            if query_start_loc is None:
++                raise ValueError("query_start_loc is required for prefill short-conv")
++            has_initial_states = metadata.has_initial_states_p
++            if has_initial_states is None:
++                raise ValueError(
++                    "has_initial_states_p is required for prefill short-conv"
++                )
++            ple_conv(
++                inputs=inputs_p,
++                residual=residual_p,
++                conv_state=conv_state,
++                conv_weights=conv_weights,
++                state_indices=state_indices_p,
++                outer_residual=outer_residual_p,
++                mode="prefill",
++                dilation=self.short_conv_dilation,
++                query_start_loc=query_start_loc,
++                has_initial_states=has_initial_states,
++                token_indices=token_indices_p,
++            )
++            if metadata.checkpoint is not None:
++                assert metadata.non_spec_query_start_loc is not None
++                self._checkpoint_exporter.export(
++                    metadata.checkpoint,
++                    raw_qkv=inputs,
++                    conv_state=conv_state,
++                    cu_seqlens=metadata.non_spec_query_start_loc,
++                    token_indices=non_spec_token_indices,
++                )
++        else:
++            num_decode_rows = (
++                non_spec_token_indices.numel()
++                if non_spec_token_indices is not None
++                else inputs.size(0)
++            )
++            ple_conv(
++                inputs=inputs,
++                residual=residual,
++                conv_state=conv_state,
++                conv_weights=conv_weights,
++                state_indices=state_indices[:num_decode_rows],
++                outer_residual=outer_residual,
++                mode="decode",
++                dilation=self.short_conv_dilation,
++                has_initial_states=metadata.has_initial_states_d,
++                token_indices=non_spec_token_indices,
++            )
++
++    # State routing consumes the current request metadata on every replay.
++    @eager_break_during_capture
++    def _short_conv(
++        self,
++        inputs: torch.Tensor,
++        residual: torch.Tensor,
++        outer_residual: torch.Tensor | None,
++    ) -> None:
++        """Update convolution state, optionally fusing both residual additions."""
++        forward_context = get_forward_context()
++        attn_metadata = forward_context.attn_metadata
++        # Profiling omits all metadata or this Mamba entry. Short convolution
++        # is a no-op there, but preserve the outer residual addition.
++        if attn_metadata is None:
++            if outer_residual is not None:
++                residual.add_(outer_residual)
++            return
++
++        if not isinstance(attn_metadata, dict):
++            raise RuntimeError(
++                "PLE short-conv expects per-layer attention metadata dict "
++                f"during inference, got {type(attn_metadata).__name__}."
++            )
++
++        layer_attn_metadata = attn_metadata.get(self.prefix)
++        if layer_attn_metadata is None:
++            if outer_residual is not None:
++                residual.add_(outer_residual)
++            return
++        if not isinstance(layer_attn_metadata, PleShortConvAttentionMetadata):
++            raise TypeError(
++                "Expected PleShortConvAttentionMetadata for layer "
++                f"'{self.prefix}', got "
++                f"{type(layer_attn_metadata).__name__}."
++            )
++
++        conv_state = self.kv_cache[0]
++        # Canonicalize both backend cache layouts to [slot, channel, window].
++        if not is_conv_state_dim_first():
++            conv_state = conv_state.transpose(-1, -2)
++        conv_weights = self.conv1d.weight.squeeze(1)
++
++        state_capacity = self.conv_state_len + self.num_spec_tokens
++        if state_capacity > 0:
++            state_size = conv_state.size(-1)
++            if state_size < state_capacity:
++                raise RuntimeError(
++                    "PLE short-conv cache is smaller than expected for "
++                    f"dilated convolution: got {state_size}, "
++                    f"expect at least {state_capacity}."
++                )
++            conv_state = conv_state[..., -state_capacity:]
++        self._short_conv_dilated_dispatch(
++            inputs=inputs,
++            residual=residual,
++            outer_residual=outer_residual,
++            metadata=layer_attn_metadata,
++            conv_state=conv_state,
++            conv_weights=conv_weights.to(dtype=inputs.dtype),
++        )
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        input_ids: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        ngram_context: torch.Tensor,
++    ) -> torch.Tensor:
++        input_ids = input_ids.reshape(-1)
++        if (
++            not self.use_sequence_parallel
++            and input_ids.shape[0] != hidden_states.shape[0]
++        ):
++            raise ValueError(
++                "PLE expects input_ids and hidden_states to have the same "
++                f"token length, got {input_ids.shape[0]} and "
++                f"{hidden_states.shape[0]}"
++            )
++        embeddings = self.ple_embedding(
++            hidden_states,
++            input_ids,
++            query_start_loc,
++            ngram_context,
++        )
++        assert embeddings.shape[0] == hidden_states.shape[0]
++        embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
++        kv, _ = self.kv_proj(embeddings)
++        key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
++        gated_output, conv_input = ple_gate(
++            key,
++            value,
++            hidden_states,
++            self.norm_key.weight,
++            self.norm_query.weight,
++            self.norm_conv.weight,
++            self.norm_key.eps,
++        )
++        if self.use_sequence_parallel:
++            # Only convolution needs full tokens. Add residuals on local shards.
++            conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
++            # Metadata may omit padding tokens or all tokens during profiling.
++            conv_output = torch.zeros_like(conv_input)
++            self._short_conv(conv_input, conv_output, outer_residual=None)
++            gated_output.add_(sp_shard(conv_output))
++            gated_output.add_(hidden_states)
++        else:
++            self._short_conv(conv_input, gated_output, hidden_states)
++        return gated_output
++
++
++__all__ = [
++    "Qwen4ExpPLEGroupedNorm",
++    "Qwen4ExpPLELayer",
++]
 diff --git a/vllm/platforms/xpu.py b/vllm/platforms/xpu.py
 index ce40cc3394..68ae37076c 100644
 --- a/vllm/platforms/xpu.py
